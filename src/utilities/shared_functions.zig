@@ -244,7 +244,6 @@ pub fn encodeEliasGamma(
     encoded_values: *ArrayList(u8),
 ) !void {
     var bit_writer = try shared_structs.BitWriter.init(allocator, encoded_values);
-    defer bit_writer.deinit();
 
     for (values) |value| {
         if (value == 0) {
