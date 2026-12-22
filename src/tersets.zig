@@ -42,6 +42,7 @@ const serfqt = @import("lossy_compression/value_representation/serf_qt.zig");
 const serfxor = @import("lossy_compression/value_representation/serf_xor.zig");
 const buff = @import("lossy_compression/value_representation/bounded_fast_floats.zig");
 const macaque = @import("lossy_compression/value_representation/macaque.zig");
+const camel = @import("lossy_compression/value_representation/camel.zig");
 
 // Import line simplification methods.
 const vw = @import("lossy_compression/line_simplification/visvalingam_whyatt.zig");
@@ -110,6 +111,7 @@ pub const Method = enum {
     MacaqueV,
     LargestTriangleThreeBuckets,
     Elf,
+    Camel,
     SerfXOR,
 };
 
@@ -134,11 +136,17 @@ pub fn compress(
     } else if (uncompressed_values.len == 1) {
         const value_as_bytes: [8]u8 = @bitCast(uncompressed_values[0]);
         try compressed_values.appendSlice(allocator, value_as_bytes[0..]);
-        try compressed_values.append(allocator, @intFromEnum(Method.Uncompressed));
+        try compressed_values.append(allocator, @backingInt(Method.Uncompressed));
         return compressed_values;
     }
 
     switch (method) {
+        .Uncompressed => {
+            for (uncompressed_values) |value| {
+                const value_as_bytes: [8]u8 = @bitCast(value);
+                try compressed_values.appendSlice(allocator, value_as_bytes[0..]);
+            }
+        },
         .PoorMansCompressionMidrange => {
             try poor_mans_compression.compressMidrange(
                 allocator,
@@ -347,12 +355,6 @@ pub fn compress(
                 configuration,
             );
         },
-        .Uncompressed => {
-            for (uncompressed_values) |value| {
-                const value_as_bytes: [8]u8 = @bitCast(value);
-                try compressed_values.appendSlice(allocator, value_as_bytes[0..]);
-            }
-        },
         .LargestTriangleThreeBuckets => {
             try lttb.compress(
                 allocator,
@@ -361,8 +363,16 @@ pub fn compress(
                 configuration,
             );
         },
+        .Camel => {
+            try camel.compress(
+                allocator,
+                uncompressed_values,
+                &compressed_values,
+                configuration,
+            );
+        },
     }
-    try compressed_values.append(allocator, @intFromEnum(method));
+    try compressed_values.append(allocator, @backingInt(method));
     return compressed_values;
 }
 
@@ -387,10 +397,18 @@ pub fn decompress(
 
     if (method_index > getMaxMethodIndex()) return Error.UnknownMethod;
 
-    const method: Method = @enumFromInt(method_index);
+    const method: Method = @fromBackingInt(@intCast(method_index));
     const compressed_values_slice = compressed_values[0 .. compressed_values.len - 1];
 
     switch (method) {
+        .Uncompressed => {
+            if (compressed_values_slice.len % 8 != 0) return Error.CorruptedCompressedData;
+            var offset: usize = 0;
+            while (offset < compressed_values_slice.len) : (offset += 8) {
+                const value: f64 = @bitCast(compressed_values_slice[offset..][0..8].*);
+                try decompressed_values.append(allocator, value);
+            }
+        },
         .PoorMansCompressionMidrange, .PoorMansCompressionMean => {
             try poor_mans_compression.decompress(allocator, compressed_values_slice, &decompressed_values);
         },
@@ -463,16 +481,11 @@ pub fn decompress(
         .SerfXOR => {
             try serfxor.decompress(allocator, compressed_values_slice, &decompressed_values);
         },
-        .Uncompressed => {
-            if (compressed_values_slice.len % 8 != 0) return Error.CorruptedCompressedData;
-            var offset: usize = 0;
-            while (offset < compressed_values_slice.len) : (offset += 8) {
-                const value: f64 = @bitCast(compressed_values_slice[offset..][0..8].*);
-                try decompressed_values.append(allocator, value);
-            }
-        },
         .LargestTriangleThreeBuckets => {
             try lttb.decompress(allocator, compressed_values_slice, &decompressed_values);
+        },
+        .Camel => {
+            try camel.decompress(allocator, compressed_values_slice, &decompressed_values);
         },
     }
 
@@ -495,7 +508,7 @@ pub fn extract(
     const method_index: u8 = compressed_values[compressed_values.len - 1];
     if (method_index > getMaxMethodIndex()) return Error.UnknownMethod;
 
-    const method: Method = @enumFromInt(method_index);
+    const method: Method = @fromBackingInt(@intCast(method_index));
     const compressed_values_slice = compressed_values[0 .. compressed_values.len - 1];
 
     switch (method) {
@@ -638,6 +651,7 @@ pub fn extract(
         .Chimp128,
         .MacaqueS,
         .MacaqueV,
+        .Camel,
         => {
             return Error.UnsupportedMethod;
         },
@@ -803,6 +817,7 @@ pub fn rebuild(
         .Chimp128,
         .MacaqueS,
         .MacaqueV,
+        .Camel,
         => {
             return Error.UnsupportedMethod;
         },
@@ -810,13 +825,13 @@ pub fn rebuild(
             return Error.UnsupportedMethod;
         },
     }
-    try compressed_values.append(allocator, @intFromEnum(method));
+    try compressed_values.append(allocator, @backingInt(method));
     return compressed_values;
 }
 
 /// Get the maximum index of the available methods in TerseTS.
 pub fn getMaxMethodIndex() usize {
-    return @typeInfo(Method).@"enum".fields.len - 1;
+    return @typeInfo(Method).@"enum".field_values.len - 1;
 }
 
 test "extract and rebuild works for any compression method supported" {
@@ -835,8 +850,8 @@ test "extract and rebuild works for any compression method supported" {
     );
 
     // Test each method.
-    inline for (std.meta.fields(Method)) |method_field| {
-        const method: Method = @enumFromInt(method_field.value);
+    inline for (@typeInfo(Method).@"enum".field_values) |method_value| {
+        const method: Method = @fromBackingInt(@intCast(method_value));
 
         if (method == Method.Uncompressed or
             method == Method.BitPackedQuantization or
@@ -849,7 +864,8 @@ test "extract and rebuild works for any compression method supported" {
             method == Method.Chimp128 or
             method == Method.MacaqueS or
             method == Method.MacaqueV or
-            method == Method.Elf)
+            method == Method.Elf or
+            method == Method.Camel)
         {
             // These compression methods are not supported for extraction
             // of the coefficients and indices. This is because even small

@@ -36,7 +36,8 @@ enum Method {
   MacaqueV                      = 24,
   LargestTriangleThreeBuckets   = 25,
   Elf                           = 26,
-  SerfXOR                       = 27,
+  Camel                         = 27,
+  SerfXOR                       = 28,
 };
 
 // A pointer to uncompressed values and the number of values.

@@ -54,6 +54,7 @@ pub enum Method {
     MacaqueV,
     LargestTriangleThreeBuckets,
     Elf,
+    Camel,
     SerfXOR,
 }
 
