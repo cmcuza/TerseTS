@@ -191,13 +191,14 @@ fn writeEndMarker(bit_writer: *shared_structs.BulkBitWriter) Error!void {
 fn getSignificantCount(value_abs: f64, significand_position: i16, last_beta_star: ?u8) u8 {
     // Seed exponent from the previous value's beta_star: a non-zero hint means this value likely
     // needs the same digit count, skipping early iterations below. No hint (first value, or the
-    // previous value was the 10^-i sentinel) falls back to Elf's own starting exponent.
+    // previous value was the 10^-i sentinel) uses Elf's smallest useful starting exponent. It must
+    // not start higher: once `value * 10^k` reaches 2^53 every f64 is integer-valued, so the
+    // integrality test passes for any digit count and digits are silently dropped.
     var exponent: i32 = if (last_beta_star) |previous_beta_star|
         (if (previous_beta_star != 0)
             @as(i32, previous_beta_star) - @as(i32, significand_position) - 1
         else if (significand_position >= 0) 1 else -@as(i32, significand_position))
-    else
-        @as(i32, elf.maximum_significant_digits) - @as(i32, significand_position) - 1;
+    else if (significand_position >= 0) 1 else -@as(i32, significand_position);
 
     // Clamp to >= 1: a very large significand_position (|value| >= ~1e17) can drive the formula
     // above to 0 or negative, and getPositivePowerOfTen requires a non-negative exponent.
@@ -318,6 +319,15 @@ fn eraser(
     }
 
     const value_prime_bits: u64 = mask & value_bits;
+
+    // The decimal-digit search can be fooled by rounding in `value * 10^k`, which yields a
+    // beta_star that is too small. Only erase when the restorer provably recovers the exact bits;
+    // otherwise store the value unchanged so Elf+ stays lossless for every f64.
+    const restored = elf.restorer(@bitCast(value_prime_bits), alpha_beta_star.beta_star) catch value;
+    if (@as(u64, @bitCast(restored)) != value_bits) {
+        try bit_writer.writeBits(@as(u2, 0b10), 2);
+        return .{ .value_prime_bits = value_bits, .new_last_beta_star = last_beta_star };
+    }
 
     // beta_star reuse: if it matches the previous erased value's beta_star, emit the 1-bit
     // case-0 marker instead of re-writing the 6-bit case-11 marker.
@@ -572,4 +582,20 @@ test "check elf_plus configuration parsing" {
         Error.InvalidConfiguration,
         compress(allocator, uncompressed_values, &compressed_values, invalid_configuration),
     );
+}
+
+test "elf_plus roundtrips values whose digits fill the full f64 precision" {
+    // -5.120544077402301e-7 needs 16 significant digits. Starting the digit search at a high
+    // exponent made `value * 10^k` integer-valued by rounding alone, so the digit count came out
+    // too small and the low digits were erased. The value is checked alone, after a normal value,
+    // and between huge values, as the generated distributions produce.
+    const value: f64 = -0.0000005120544077402301;
+    const cases = [_][]const f64{
+        &[_]f64{ 1.0, value },
+        &[_]f64{ 1.5, value, 2.25 },
+        &[_]f64{ -1.96719011158758e+300, value, -2.81054124741852e+300 },
+    };
+    for (cases) |uncompressed_values| {
+        try tester.expectLosslessRoundTrip(testing.allocator, compress, decompress, uncompressed_values);
+    }
 }
