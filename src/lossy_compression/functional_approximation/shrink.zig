@@ -74,9 +74,6 @@ pub fn compress(
         parsed_configuration.abs_error_bound.?
     else
         parsed_configuration.residual_error_bound.?;
-    // Residuals are restored to the bucket midpoint, so the bucket spans twice the bound.
-    const residual_bucket: f32 =
-        @floatCast(shared_functions.createQuantizationBucket(residual_bound));
     const base_error_bound: f32 = if (has_abs)
         parsed_configuration.abs_error_bound.? * 2.0
     else
@@ -107,6 +104,16 @@ pub fn compress(
         &base_segments_metadata,
     );
 
+    // Residuals are restored to the bucket midpoint, so the bucket spans twice the bound, less the
+    // rounding of adding a residual to a value as large as the series holds.
+    var largest_magnitude: f64 = 0;
+    for (uncompressed_values) |value| largest_magnitude = @max(largest_magnitude, @abs(value));
+    const spacing = math.nextAfter(f64, largest_magnitude, math.inf(f64)) - largest_magnitude;
+    const usable_bound = @as(f64, residual_bound) - 2.0 * spacing;
+    if (usable_bound <= 0) return Error.UnsupportedInput;
+    const residual_bucket: f32 =
+        @floatCast(shared_functions.createQuantizationBucket(@floatCast(usable_bound)));
+
     // SHRINK Phase 3 (Section III-D, Algorithms 5-6): pick a clean candidate slope per sub-base
     // segment and compute the residuals between the original values and the resulting line.
     var residuals = ArrayList(i64).empty;
@@ -115,6 +122,7 @@ pub fn compress(
         allocator,
         uncompressed_values,
         base_segments_metadata.items,
+        residual_bound,
         residual_bucket,
         &residuals,
     );
@@ -512,13 +520,15 @@ fn adaptiveErrorBound(base_error_bound: f32, interval_range: f64, global_range: 
 /// every point covered by that segment. The residuals are appended, in series order, to
 /// `residuals` as signed integers representing the quantization bucket index relative to the
 /// segment's residual range, ready to be shifted by `minimum_residual` for storage.
-/// `residual_error_bound` is the bucket width and must be positive. Returns
-/// `Error.UnsupportedInput` if a bucket index does not fit in an `i64`.
+/// `residual_error_bound` is the maximum error and `residual_bucket` the positive bucket width.
+/// Returns `Error.UnsupportedInput` if a bucket index does not fit in an `i64`, or if a value
+/// would decode outside the bound.
 fn computeResiduals(
     allocator: Allocator,
     uncompressed_values: []const f64,
     base_segments_metadata: []const SegmentMetadata,
     residual_error_bound: f32,
+    residual_bucket: f32,
     residuals: *ArrayList(i64),
 ) Error!void {
     for (0..base_segments_metadata.len) |segment_index| {
@@ -543,10 +553,17 @@ fn computeResiduals(
 
             // Section III-D, Eq. 6. The minimum quantized residual is subtracted in
             // `writeResiduals` to shift all values toward zero, matching the paper's approach.
-            const bucket_index = @floor(residual / residual_error_bound);
+            const bucket_index = @floor(residual / residual_bucket);
             // Also false for NaN.
             if (!(bucket_index >= -0x1p63 and bucket_index < 0x1p63)) return Error.UnsupportedInput;
-            try residuals.append(allocator, @as(i64, @intFromFloat(bucket_index)));
+            const quantized: i64 = @intFromFloat(bucket_index);
+
+            // Never write a value that decodes outside the bound.
+            const decoded = predicted + dequantizeResidual(quantized, residual_bucket);
+            if (@abs(uncompressed_values[i] - decoded) > residual_error_bound) {
+                return Error.UnsupportedInput;
+            }
+            try residuals.append(allocator, quantized);
         }
     }
 }
@@ -1232,4 +1249,26 @@ test "SHRINK rebuilds from indices converted to f64 and back" {
     defer rebuilt_values.deinit(allocator);
     try rebuild(allocator, indices.items, coefficients.items, &rebuilt_values);
     try testing.expectEqualSlices(u8, compressed_values.items, rebuilt_values.items);
+}
+
+test "SHRINK keeps the error bound where f64 spacing is coarse" {
+    const allocator = testing.allocator;
+    // Near 7e13 neighbouring `f64` values are 0.0156 apart, far more than the bucket's margin.
+    var prng = std.Random.DefaultPrng.init(3);
+    const random = prng.random();
+    var uncompressed_values: [20000]f64 = undefined;
+    for (&uncompressed_values) |*value| value.* = -7.2e13 + random.float(f64) * 1e9;
+
+    var compressed_values = ArrayList(u8).empty;
+    defer compressed_values.deinit(allocator);
+    try compress(allocator, &uncompressed_values, &compressed_values,
+        \\ {"abs_error_bound": 0.5261748}
+    );
+    var decompressed_values = ArrayList(f64).empty;
+    defer decompressed_values.deinit(allocator);
+    try decompress(allocator, compressed_values.items, &decompressed_values);
+
+    for (uncompressed_values, decompressed_values.items) |original, decompressed| {
+        try testing.expect(@abs(original - decompressed) <= @as(f32, 0.5261748));
+    }
 }
