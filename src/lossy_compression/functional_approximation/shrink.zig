@@ -20,11 +20,12 @@
 //!
 //! This implementation reuses `shared_structs.SegmentMetadata` to represent cones
 //! `(start_index, intercept = Theta, lower_bound_slope = Psi-, upper_bound_slope = Psi+)`
-//! and reuses Sim-Piece's segment-merging routine, since both algorithms solve the same
-//! sub-problem (greedily merging overlapping slope intervals that share an origin).
+//! and shares Sim-Piece's segment merging, since both algorithms merge overlapping slope
+//! intervals that share an origin.
 
 const std = @import("std");
 const math = std.math;
+const mem = std.mem;
 const testing = std.testing;
 const ArrayList = std.ArrayList;
 const Allocator = std.mem.Allocator;
@@ -39,8 +40,6 @@ const shared_functions = @import("../../utilities/shared_functions.zig");
 const DiscretePoint = shared_structs.DiscretePoint;
 const SegmentMetadata = shared_structs.SegmentMetadata;
 
-const sim_piece = @import("sim_piece.zig");
-
 const tester = @import("../../tester.zig");
 
 /// Header fields from the residuals section of the compressed stream.
@@ -53,11 +52,10 @@ const ResidualsHeader = struct {
     count: usize,
 };
 
-/// Compresses `uncompressed_values` using the "SHRINK" algorithm. The function writes the result
-/// to `compressed_values`. The `allocator` is used for memory allocation of intermediate data
-/// structures and the `method_configuration` parser. The `method_configuration` is expected to be
-/// of `ShrinkConfiguration` type, otherwise `Error.InvalidConfiguration` is returned. If any other
-/// error occurs during the execution of the method, it is returned.
+/// Compress `uncompressed_values` into `compressed_values` with SHRINK, using `allocator`.
+/// `method_configuration` is a `configuration.ShrinkConfiguration`, else
+/// `Error.InvalidConfiguration`. `uncompressed_values` must not be empty. Returns
+/// `Error.UnsupportedInput` for non-finite or too large values and residuals.
 pub fn compress(
     allocator: Allocator,
     uncompressed_values: []const f64,
@@ -70,41 +68,20 @@ pub fn compress(
         method_configuration,
     );
 
-    // The original SHRINK paper proposes a scheme with different error resolutions for the
-    // residual part. In this implementation, the error bound is fixed for the whole sequence.
-    const has_abs =
-        parsed_configuration.abs_error_bound != null;
-    const has_base =
-        parsed_configuration.base_error_bound != null;
-    const has_residual =
-        parsed_configuration.residual_error_bound != null;
-
-    if (!((has_abs and !has_base and !has_residual) or
-        (!has_abs and has_base and has_residual)))
-    {
-        return error.InvalidConfiguration;
-    }
-
-    const residual_error_bound: f32 = if (has_abs)
-        @floatCast(shared_functions.createQuantizationBucket(parsed_configuration.abs_error_bound.?))
+    // The paper allows several residual resolutions; TerseTS uses one bound for the whole series.
+    const has_abs = parsed_configuration.abs_error_bound != null;
+    const residual_bound = if (has_abs)
+        parsed_configuration.abs_error_bound.?
     else
         parsed_configuration.residual_error_bound.?;
-
+    // Residuals are restored to the bucket midpoint, so the bucket spans twice the bound.
+    const residual_bucket: f32 =
+        @floatCast(shared_functions.createQuantizationBucket(residual_bound));
     const base_error_bound: f32 = if (has_abs)
         parsed_configuration.abs_error_bound.? * 2.0
     else
         parsed_configuration.base_error_bound.?;
-
-    // `lambda` controls the default interval length `L = lambda * n * base_error_bound` used to
-    // estimate the local fluctuation level of the data, see SHRINK paper Section III-B, Eq. (4).
     const lambda: f32 = parsed_configuration.lambda;
-
-    if (residual_error_bound <= 0.0 or
-        base_error_bound <= 0.0 or
-        lambda <= 0.0 or lambda > 1.0)
-    {
-        return error.InvalidConfiguration;
-    }
 
     // SHRINK Phase 1 (Section III-B, Algorithms 2-3): compute cones using a base error threshold
     // that adapts to local data fluctuation.
@@ -124,7 +101,11 @@ pub fn compress(
     // segment-merging phase, so it is reused directly.
     var base_segments_metadata = ArrayList(SegmentMetadata).empty;
     defer base_segments_metadata.deinit(allocator);
-    try sim_piece.mergeSegmentsMetadata(allocator, segments_metadata, &base_segments_metadata);
+    try shared_functions.mergeSegmentsMetadata(
+        allocator,
+        segments_metadata,
+        &base_segments_metadata,
+    );
 
     // SHRINK Phase 3 (Section III-D, Algorithms 5-6): pick a clean candidate slope per sub-base
     // segment and compute the residuals between the original values and the resulting line.
@@ -134,18 +115,22 @@ pub fn compress(
         allocator,
         uncompressed_values,
         base_segments_metadata.items,
-        residual_error_bound,
+        residual_bucket,
         &residuals,
     );
 
     // Serialize the knowledge base followed by the quantized residual stream.
-    try writeBase(allocator, base_segments_metadata.items, uncompressed_values.len, compressed_values);
-    try writeResiduals(allocator, residuals.items, residual_error_bound, compressed_values);
+    try writeBase(
+        allocator,
+        base_segments_metadata.items,
+        uncompressed_values.len,
+        compressed_values,
+    );
+    try writeResiduals(allocator, residuals.items, residual_bucket, compressed_values);
 }
 
-/// Decompresses `compressed_values` produced by SHRINK. The function writes the result to
-/// `decompressed_values`. The `allocator` is used for memory allocation of intermediate data
-/// structures. If an error occurs it is returned.
+/// Decompress SHRINK's `compressed_values` into `decompressed_values`, using `allocator`.
+/// Returns `Error.CorruptedCompressedData` for a malformed stream.
 pub fn decompress(
     allocator: Allocator,
     compressed_values: []const u8,
@@ -154,16 +139,24 @@ pub fn decompress(
     var base_segments_metadata = ArrayList(SegmentMetadata).empty;
     defer base_segments_metadata.deinit(allocator);
     var offset: usize = 0;
-    const series_length = try readBase(allocator, compressed_values, &offset, &base_segments_metadata);
+    const series_length = try readBase(
+        allocator,
+        compressed_values,
+        &offset,
+        &base_segments_metadata,
+    );
 
     var stored = ArrayList(u64).empty;
     defer stored.deinit(allocator);
     const header = try readResiduals(allocator, compressed_values, &offset, &stored);
+    if (header.count != series_length) return Error.CorruptedCompressedData;
 
     var residuals = ArrayList(i64).empty;
     defer residuals.deinit(allocator);
     for (stored.items) |value| {
-        try residuals.append(allocator, @as(i64, @intCast(value)) + header.minimum_residual);
+        const residual = math.cast(i64, @as(i128, value) + header.minimum_residual) orelse
+            return Error.CorruptedCompressedData;
+        try residuals.append(allocator, residual);
     }
 
     // Combine residuals and base segments.
@@ -192,10 +185,10 @@ pub fn decompress(
 /// The compressed stream consists of a base section followed by a residuals section.
 /// The base section encodes: a segment count (usize), for each segment: (start_index, intercept,
 /// lower_bound_slope, upper_bound_slope), and the series length (usize).
-/// The residuals section encodes: residual_error_bound (f32), minimum_residual (i64), residuals_count (usize),
-/// followed by the shifted residual values as raw u64 values.
-/// A `indices` ArrayList stores the segment count, all start indices, the series length,
-/// minimum_residual (bitcast to u64), the residuals count, and the stored residual values.
+/// The residuals section is laid out as `writeResiduals` documents.
+/// The `indices` ArrayList stores the segment count, all start indices, the series length,
+/// minimum_residual (ZigZag encoded, so it stays small), the residuals count, and the unpacked
+/// shifted residuals.
 /// A `coefficients` ArrayList stores the per-segment (intercept, lower_bound_slope,
 /// upper_bound_slope) values and the residual_error_bound.
 /// Any loss or misalignment of the indices may produce a stream that cannot be decompressed or
@@ -215,7 +208,12 @@ pub fn extract(
     var base_segments_metadata = ArrayList(SegmentMetadata).empty;
     defer base_segments_metadata.deinit(allocator);
     var offset: usize = 0;
-    const series_length = try readBase(allocator, compressed_values, &offset, &base_segments_metadata);
+    const series_length = try readBase(
+        allocator,
+        compressed_values,
+        &offset,
+        &base_segments_metadata,
+    );
 
     try indices.append(allocator, base_segments_metadata.items.len);
     for (base_segments_metadata.items) |segment| {
@@ -232,7 +230,7 @@ pub fn extract(
     const header = try readResiduals(allocator, compressed_values, &offset, &stored);
 
     try coefficients.append(allocator, @as(f64, @floatCast(header.error_bound)));
-    try indices.append(allocator, @as(u64, @bitCast(header.minimum_residual)));
+    try indices.append(allocator, shared_functions.encodeZigZag(header.minimum_residual));
     try indices.append(allocator, header.count);
 
     for (stored.items) |value| {
@@ -240,18 +238,9 @@ pub fn extract(
     }
 }
 
-/// Rebuilds SHRINK's `compressed_values` from the provided `indices` and `coefficients`.
-/// The encoding matches the layout produced by `extract`. The function reconstructs the
-/// base section (segment count, per-segment metadata, series length) followed by the
-/// residuals section (residual_error_bound, minimum_residual, residuals count, and raw u64
-/// values). The `indices` array provides the integer metadata and stored residual values,
-/// while the `coefficients` array provides the floating-point parameters.
-/// Any loss or misalignment of the indices or coefficients, such as incorrect segment
-/// count, mismatched residual count, or corrupted slope bounds, may produce a compressed
-/// stream that cannot be decompressed or yields incorrect results. Only structural validation
-/// is performed. Semantic consistency must be ensured by the caller. If the arrays do not
-/// match the expected layout, `Error.CorruptedCompressedData` is returned. The `allocator`
-/// handles the memory allocations of the output array. Allocation errors are propagated.
+/// Rebuild SHRINK's `compressed_values` from `indices` and `coefficients`, laid out as `extract`
+/// documents, using `allocator`. Returns `Error.CorruptedCompressedData` if a value is missing or
+/// left over. Segment geometry is checked by `decompress`, not here.
 pub fn rebuild(
     allocator: Allocator,
     indices: []const u64,
@@ -261,7 +250,8 @@ pub fn rebuild(
     if (indices.len < 4) return Error.CorruptedCompressedData;
 
     // Write the base section.
-    const segments_count: usize = std.math.cast(usize, indices[0]) orelse return Error.CorruptedCompressedData;
+    const segments_count: usize = std.math.cast(usize, indices[0]) orelse
+        return Error.CorruptedCompressedData;
 
     try shared_functions.appendValue(allocator, usize, segments_count, compressed_values);
 
@@ -293,25 +283,73 @@ pub fn rebuild(
 
     // Write the residuals section.
     const residual_error_bound: f64 = coefficients[coefficients_offset];
-    try shared_functions.appendValue(allocator, f32, @as(f32, @floatCast(residual_error_bound)), compressed_values);
-
-    const minimum_residual: i64 = @as(i64, @bitCast(indices[indices_offset]));
+    const minimum_residual = shared_functions.decodeZigZag(indices[indices_offset]);
     indices_offset += 1;
-    try shared_functions.appendValue(allocator, i64, minimum_residual, compressed_values);
 
-    const residuals_count: usize = std.math.cast(usize, indices[indices_offset]) orelse return Error.CorruptedCompressedData;
+    const residuals_count: usize = std.math.cast(usize, indices[indices_offset]) orelse
+        return Error.CorruptedCompressedData;
     indices_offset += 1;
-    try shared_functions.appendValue(allocator, usize, residuals_count, compressed_values);
 
-    if (residuals_count > 0) {
-        if (indices.len - indices_offset < residuals_count) return Error.CorruptedCompressedData;
+    // Every index and coefficient must be used.
+    if (indices.len - indices_offset != residuals_count) return Error.CorruptedCompressedData;
+    if (coefficients.len - coefficients_offset != 1) return Error.CorruptedCompressedData;
 
-        const stored_values = indices[indices_offset .. indices_offset + residuals_count];
-        for (stored_values) |value| {
-            try shared_functions.appendValue(allocator, u64, value, compressed_values);
-        }
-    }
+    try writeShiftedResiduals(
+        allocator,
+        indices[indices_offset..],
+        minimum_residual,
+        @floatCast(residual_error_bound),
+        compressed_values,
+    );
 }
+
+/// Minimum and maximum of a window that only moves forward, in amortized constant time per value.
+const SlidingRange = struct {
+    /// Indices of the candidate maxima and minima, in series order, from the two heads on.
+    maxima: ArrayList(usize) = .empty,
+    minima: ArrayList(usize) = .empty,
+    maxima_head: usize = 0,
+    minima_head: usize = 0,
+    /// First index not yet added.
+    next: usize = 0,
+
+    /// Free the candidate lists with `allocator`.
+    fn deinit(self: *SlidingRange, allocator: Allocator) void {
+        self.maxima.deinit(allocator);
+        self.minima.deinit(allocator);
+    }
+
+    /// Return max - min of `values[start..end]`, allocating with `allocator`. The window must not
+    /// be empty, and neither `start` nor `end` may decrease between calls.
+    fn advance(
+        self: *SlidingRange,
+        allocator: Allocator,
+        values: []const f64,
+        start: usize,
+        end: usize,
+    ) Error!f64 {
+        self.next = @max(self.next, start);
+        while (self.next < end) : (self.next += 1) {
+            const value = values[self.next];
+            while (self.maxima.items.len > self.maxima_head and
+                values[self.maxima.items[self.maxima.items.len - 1]] <= value)
+            {
+                _ = self.maxima.pop();
+            }
+            while (self.minima.items.len > self.minima_head and
+                values[self.minima.items[self.minima.items.len - 1]] >= value)
+            {
+                _ = self.minima.pop();
+            }
+            try self.maxima.append(allocator, self.next);
+            try self.minima.append(allocator, self.next);
+        }
+        while (self.maxima.items[self.maxima_head] < start) self.maxima_head += 1;
+        while (self.minima.items[self.minima_head] < start) self.minima_head += 1;
+        return values[self.maxima.items[self.maxima_head]] -
+            values[self.minima.items[self.minima_head]];
+    }
+};
 
 /// SHRINK Phase 1. Computes the `segments_metadata` (cones) for `uncompressed_values` using an
 /// adaptive base error threshold derived from `base_error_bound` and `lambda`. This mirrors
@@ -326,12 +364,17 @@ fn computeAdaptiveSegmentsMetadata(
     lambda: f32,
 ) Error!void {
 
-    // Check if the first point is NaN, infinite, or a reduced precision f64. If so, return error.
-    if (!math.isFinite(uncompressed_values[0]) or @abs(uncompressed_values[0]) > tester.max_test_value)
-        return Error.UnsupportedInput;
+    // Reject NaN, infinities and values too large to keep their precision.
+    for (uncompressed_values) |value| {
+        if (!math.isFinite(value) or @abs(value) > tester.max_test_value) {
+            return Error.UnsupportedInput;
+        }
+    }
 
     // Used for phase division.
     const global_range = computeRange(uncompressed_values);
+    var window: SlidingRange = .{};
+    defer window.deinit(allocator);
 
     var upper_bound_slope: f64 = math.floatMax(f64);
     var lower_bound_slope: f64 = -math.floatMax(f64);
@@ -340,19 +383,21 @@ fn computeAdaptiveSegmentsMetadata(
     var start_point: DiscretePoint = .{ .index = 0, .value = uncompressed_values[0] };
 
     var adaptive_error_bound = adaptiveErrorBound(
-        uncompressed_values,
-        0,
         base_error_bound,
-        lambda,
+        try window.advance(
+            allocator,
+            uncompressed_values,
+            0,
+            intervalEnd(uncompressed_values.len, 0, base_error_bound, lambda),
+        ),
         global_range,
     );
-    var quantized_intercept = sim_piece.quantize(uncompressed_values[0], adaptive_error_bound);
+    var quantized_intercept = shared_functions.quantizeFloor(
+        uncompressed_values[0],
+        adaptive_error_bound,
+    );
 
     for (1..uncompressed_values.len) |current_index| {
-        if (!math.isFinite(uncompressed_values[current_index])) {
-            return Error.UnsupportedInput;
-        }
-
         const end_point: DiscretePoint = .{
             .index = current_index,
             .value = uncompressed_values[current_index],
@@ -376,13 +421,24 @@ fn computeAdaptiveSegmentsMetadata(
 
             start_point = end_point;
             adaptive_error_bound = adaptiveErrorBound(
-                uncompressed_values,
-                current_index, // Same as end_point.index.
                 base_error_bound,
-                lambda,
+                try window.advance(
+                    allocator,
+                    uncompressed_values,
+                    current_index,
+                    intervalEnd(
+                        uncompressed_values.len,
+                        current_index,
+                        base_error_bound,
+                        lambda,
+                    ),
+                ),
                 global_range,
             );
-            quantized_intercept = sim_piece.quantize(start_point.value, adaptive_error_bound);
+            quantized_intercept = shared_functions.quantizeFloor(
+                start_point.value,
+                adaptive_error_bound,
+            );
             upper_bound_slope = math.floatMax(f64);
             lower_bound_slope = -math.floatMax(f64);
         } else {
@@ -415,42 +471,40 @@ fn computeAdaptiveSegmentsMetadata(
     }
 }
 
-/// Computes the global value range (max - min) of `values`, used as Delta in Eq. (4). Returns
-/// a minimum of a small positive epsilon to avoid division by zero for constant series.
+/// Return max - min of the finite, non-empty `values`, used as Delta in Eq. (4).
 fn computeRange(values: []const f64) f64 {
     var min_value = values[0];
     var max_value = values[0];
     for (values) |value| {
-        if (math.isFinite(value)) {
-            min_value = @min(min_value, value);
-            max_value = @max(max_value, value);
-        }
+        min_value = @min(min_value, value);
+        max_value = @max(max_value, value);
     }
-    const range = max_value - min_value;
-    return if (range > 0) range else 1e-7;
+    return max_value - min_value;
 }
 
-/// Computes the adaptive base error threshold `epsilon_hat_b` for the interval of default length
-/// `L = lambda * n * base_error_bound` starting at `start_index`, following SHRINK Algorithm 2
-/// (Phases Division).
-fn adaptiveErrorBound(
-    uncompressed_values: []const f64,
+/// Return the end of the interval at `start_index` in a series of `series_length` values. Its
+/// default length is `lambda * series_length * base_error_bound`, at least 1 (Algorithm 2).
+fn intervalEnd(
+    series_length: usize,
     start_index: usize,
     base_error_bound: f32,
     lambda: f32,
-    global_range: f64,
-) f32 {
-    const n: f64 = @floatFromInt(uncompressed_values.len);
-    const L: f64 = @as(f64, lambda) * n * @as(f64, base_error_bound);
+) usize {
+    const default_interval_length: f64 = @as(f64, lambda) *
+        @as(f64, @floatFromInt(series_length)) * @as(f64, base_error_bound);
+    const remaining = series_length - start_index;
+    // Compare before converting: the length can exceed any `usize`.
+    if (default_interval_length >= @as(f64, @floatFromInt(remaining))) return series_length;
+    return start_index + @max(1, @as(usize, @intFromFloat(default_interval_length)));
+}
 
-    const interval_length: usize = @max(1, @as(usize, @intFromFloat(L)));
-    const end_index = @min(uncompressed_values.len, start_index + interval_length);
-    const interval = computeRange(uncompressed_values[start_index..end_index]);
-
-    const beta_i = interval / global_range;
+/// Return the adaptive base error bound of an interval (Eq. (4)): `base_error_bound` scaled by how
+/// `interval_range` compares to `global_range`, the ranges of the interval and of the series.
+fn adaptiveErrorBound(base_error_bound: f32, interval_range: f64, global_range: f64) f32 {
+    // A constant series has no global range; treat its intervals as spanning all of it.
+    const beta_i = if (global_range > 0) interval_range / global_range else 1.0;
     const exponent: f64 = (2.0 / 3.0) - beta_i;
-    const adaptive: f64 = @as(f64, base_error_bound) * @exp(exponent);
-    return @floatCast(adaptive);
+    return @floatCast(@as(f64, base_error_bound) * @exp(exponent));
 }
 
 /// SHRINK Phase 3 (Section III-D). For each sub-base segment in `base_segments_metadata`, selects
@@ -458,8 +512,8 @@ fn adaptiveErrorBound(
 /// every point covered by that segment. The residuals are appended, in series order, to
 /// `residuals` as signed integers representing the quantization bucket index relative to the
 /// segment's residual range, ready to be shifted by `minimum_residual` for storage.
-/// If `residual_error_bound` is zero, no residuals are computed and `residuals` stays empty,
-/// meaning decompression will only be able to reconstruct the (looser) base approximation.
+/// `residual_error_bound` is the bucket width and must be positive. Returns
+/// `Error.UnsupportedInput` if a bucket index does not fit in an `i64`.
 fn computeResiduals(
     allocator: Allocator,
     uncompressed_values: []const f64,
@@ -467,9 +521,6 @@ fn computeResiduals(
     residual_error_bound: f32,
     residuals: *ArrayList(i64),
 ) Error!void {
-    // No residual part.
-    if (residual_error_bound == 0.0) return;
-
     for (0..base_segments_metadata.len) |segment_index| {
         const current_metadata = base_segments_metadata[segment_index];
 
@@ -492,8 +543,10 @@ fn computeResiduals(
 
             // Section III-D, Eq. 6. The minimum quantized residual is subtracted in
             // `writeResiduals` to shift all values toward zero, matching the paper's approach.
-            const quantized: i64 = @intFromFloat(@floor(residual / residual_error_bound));
-            try residuals.append(allocator, quantized);
+            const bucket_index = @floor(residual / residual_error_bound);
+            // Also false for NaN.
+            if (!(bucket_index >= -0x1p63 and bucket_index < 0x1p63)) return Error.UnsupportedInput;
+            try residuals.append(allocator, @as(i64, @intFromFloat(bucket_index)));
         }
     }
 }
@@ -546,31 +599,72 @@ fn writeBase(
     series_length: usize,
     compressed_values: *ArrayList(u8),
 ) Error!void {
-    try shared_functions.appendValue(allocator, usize, base_segments_metadata.len, compressed_values);
+    try shared_functions.appendValue(
+        allocator,
+        usize,
+        base_segments_metadata.len,
+        compressed_values,
+    );
     for (base_segments_metadata) |segment_metadata| {
-        try shared_functions.appendValue(allocator, usize, segment_metadata.start_index, compressed_values);
-        try shared_functions.appendValue(allocator, f64, segment_metadata.intercept, compressed_values);
-        try shared_functions.appendValue(allocator, f64, segment_metadata.lower_bound_slope, compressed_values);
-        try shared_functions.appendValue(allocator, f64, segment_metadata.upper_bound_slope, compressed_values);
+        try shared_functions.appendValue(
+            allocator,
+            usize,
+            segment_metadata.start_index,
+            compressed_values,
+        );
+        try shared_functions.appendValue(
+            allocator,
+            f64,
+            segment_metadata.intercept,
+            compressed_values,
+        );
+        try shared_functions.appendValue(
+            allocator,
+            f64,
+            segment_metadata.lower_bound_slope,
+            compressed_values,
+        );
+        try shared_functions.appendValue(
+            allocator,
+            f64,
+            segment_metadata.upper_bound_slope,
+            compressed_values,
+        );
     }
     try shared_functions.appendValue(allocator, usize, series_length, compressed_values);
 }
 
-/// Reads the knowledge base written by `writeBase` from `compressed_values`. Returns the
-/// total series length encoded after the base and the offset where the residual encodings
-/// start. The `allocator` is used to allocate `base_segments_metadata`.
+/// Read a `T` from `compressed_values` at `offset`, advancing it. Returns
+/// `Error.CorruptedCompressedData` if the stream is too short.
+fn readStreamValue(comptime T: type, compressed_values: []const u8, offset: *usize) Error!T {
+    return shared_functions.readOffsetValue(T, compressed_values, offset) catch
+        Error.CorruptedCompressedData;
+}
+
+/// Read the base written by `writeBase` from `compressed_values` at `offset` into
+/// `base_segments_metadata`, using `allocator`, and return the series length. Segments must start
+/// at 0 and strictly increase below that length, else `Error.CorruptedCompressedData`.
 fn readBase(
     allocator: Allocator,
     compressed_values: []const u8,
     offset: *usize,
     base_segments_metadata: *ArrayList(SegmentMetadata),
 ) Error!usize {
-    const segments_count = try shared_functions.readOffsetValue(usize, compressed_values, offset);
-    for (0..segments_count) |_| {
-        const start_index = try shared_functions.readOffsetValue(usize, compressed_values, offset);
-        const intercept = try shared_functions.readOffsetValue(f64, compressed_values, offset);
-        const lower_bound_slope = try shared_functions.readOffsetValue(f64, compressed_values, offset);
-        const upper_bound_slope = try shared_functions.readOffsetValue(f64, compressed_values, offset);
+    const segments_count = try readStreamValue(usize, compressed_values, offset);
+    if (segments_count == 0) return Error.CorruptedCompressedData;
+    var previous_start_index: usize = 0;
+    for (0..segments_count) |segment_index| {
+        const start_index = try readStreamValue(usize, compressed_values, offset);
+        const is_ordered = if (segment_index == 0)
+            start_index == 0
+        else
+            start_index > previous_start_index;
+        if (!is_ordered) return Error.CorruptedCompressedData;
+        previous_start_index = start_index;
+
+        const intercept = try readStreamValue(f64, compressed_values, offset);
+        const lower_bound_slope = try readStreamValue(f64, compressed_values, offset);
+        const upper_bound_slope = try readStreamValue(f64, compressed_values, offset);
         try base_segments_metadata.append(allocator, .{
             .start_index = start_index,
             .intercept = intercept,
@@ -578,67 +672,102 @@ fn readBase(
             .upper_bound_slope = upper_bound_slope,
         });
     }
-    return try shared_functions.readOffsetValue(usize, compressed_values, offset);
+    const series_length = try readStreamValue(usize, compressed_values, offset);
+    if (previous_start_index >= series_length) return Error.CorruptedCompressedData;
+    return series_length;
 }
 
-/// Writes `residuals` to `compressed_values`, prefixed by the `residual_error_bound` used to
-/// quantize them, the minimum quantized residual `minimum_residual` for shifting, and the number of residuals.
-/// Residuals are shifted by `minimum_residual` to produce unsigned values in `[0, K]` and stored
-/// directly as u64 values. This follows the SHRINK paper (Section III-D) which subtracts the
-/// minimum residual before quantizing. If `residuals` is empty, only the (zero) residual error
-/// bound, a zero minimum_residual, and a zero count are written; decompression then returns the base
-/// approximation unchanged.
+/// Write the quantized `residuals` and their bucket width `residual_error_bound` to
+/// `compressed_values`, using `allocator`. The minimum residual is subtracted from each, and the
+/// results are written by `writeShiftedResiduals`.
 fn writeResiduals(
     allocator: Allocator,
     residuals: []const i64,
     residual_error_bound: f32,
     compressed_values: *ArrayList(u8),
 ) Error!void {
-    // Find the minimum quantized residual to shift residuals toward zero,
-    // aligning with the SHRINK paper (Section III-D, Eq. 6).
     var minimum_residual: i64 = if (residuals.len > 0) residuals[0] else 0;
     for (residuals) |residual| {
         if (residual < minimum_residual) minimum_residual = residual;
     }
 
-    try shared_functions.appendValue(allocator, f32, residual_error_bound, compressed_values);
-    try shared_functions.appendValue(allocator, i64, minimum_residual, compressed_values);
-    try shared_functions.appendValue(allocator, usize, residuals.len, compressed_values);
-    if (residuals.len == 0) return;
-
+    var shifted_residuals = ArrayList(u64).empty;
+    defer shifted_residuals.deinit(allocator);
     for (residuals) |residual| {
-        try shared_functions.appendValue(
+        // The difference of two `i64` can exceed `i64` but always fits `u64`.
+        try shifted_residuals.append(
             allocator,
-            u64,
-            @intCast(residual - minimum_residual),
-            compressed_values,
+            @intCast(@as(i128, residual) - minimum_residual),
         );
     }
+
+    try writeShiftedResiduals(
+        allocator,
+        shifted_residuals.items,
+        minimum_residual,
+        residual_error_bound,
+        compressed_values,
+    );
 }
 
-/// Reads the residual section header and its raw u64 values into `stored`.
-/// The allocator is used to append the values. Returns the header fields.
+/// Append the residuals section to `compressed_values`, using `allocator`:
+/// `[residual_error_bound: f32][minimum_residual: i64][count: usize][bit_width: u8]`, then each
+/// value of `shifted_residuals` in `bit_width` bits, the last byte padded with zeros. The width
+/// is at least 1, so the stream length bounds the count.
+fn writeShiftedResiduals(
+    allocator: Allocator,
+    shifted_residuals: []const u64,
+    minimum_residual: i64,
+    residual_error_bound: f32,
+    compressed_values: *ArrayList(u8),
+) Error!void {
+    var largest: u64 = 0;
+    for (shifted_residuals) |value| largest = @max(largest, value);
+    const bit_width: u8 = @max(1, shared_functions.bitsNeededUnsigned(largest));
+
+    try shared_functions.appendValue(allocator, f32, residual_error_bound, compressed_values);
+    try shared_functions.appendValue(allocator, i64, minimum_residual, compressed_values);
+    try shared_functions.appendValue(allocator, usize, shifted_residuals.len, compressed_values);
+    try shared_functions.appendValue(allocator, u8, bit_width, compressed_values);
+
+    var bit_writer = try shared_structs.BulkBitWriter.init(allocator, compressed_values);
+    for (shifted_residuals) |value| try bit_writer.writeBits(value, bit_width);
+    try bit_writer.flushBits();
+}
+
+/// Read the residuals section from `compressed_values` at `offset`, appending the shifted values
+/// to `stored` with `allocator`, and return the header. Returns `Error.CorruptedCompressedData`
+/// for a bad bit width or a truncated stream.
 fn readResiduals(
     allocator: Allocator,
     compressed_values: []const u8,
     offset: *usize,
     stored: *ArrayList(u64),
 ) Error!ResidualsHeader {
-    const error_bound = try shared_functions.readOffsetValue(f32, compressed_values, offset);
-    const minimum_residual = try shared_functions.readOffsetValue(i64, compressed_values, offset);
-    const count = try shared_functions.readOffsetValue(usize, compressed_values, offset);
+    const error_bound = try readStreamValue(f32, compressed_values, offset);
+    const minimum_residual = try readStreamValue(i64, compressed_values, offset);
+    const count = try readStreamValue(usize, compressed_values, offset);
+    const bit_width = try readStreamValue(u8, compressed_values, offset);
+    if (bit_width == 0 or bit_width > 64) return Error.CorruptedCompressedData;
+
+    const bit_count = math.mul(usize, count, bit_width) catch
+        return Error.CorruptedCompressedData;
+    const byte_count = bit_count / 8 + @intFromBool(bit_count % 8 != 0);
+    if (byte_count > compressed_values.len - offset.*) return Error.CorruptedCompressedData;
+
+    var bit_reader = shared_structs.BulkBitReader.init(compressed_values[offset.*..]);
     for (0..count) |_| {
-        try stored.append(
-            allocator,
-            try shared_functions.readOffsetValue(u64, compressed_values, offset),
-        );
+        const value = bit_reader.readBitsNoEof(u64, bit_width) catch
+            return Error.CorruptedCompressedData;
+        try stored.append(allocator, value);
     }
+    offset.* += byte_count;
     return .{ .error_bound = error_bound, .minimum_residual = minimum_residual, .count = count };
 }
 
 /// Reconstructs the decompressed values for indices `[start_index, end_index)` covered by
 /// `segment_metadata`, evaluating the base linear approximation and adding back the dequantized
-/// residual at each point if `residuals` is non-empty.
+/// residual at each point.
 fn decompressSegment(
     allocator: Allocator,
     segment_metadata: SegmentMetadata,
@@ -648,7 +777,10 @@ fn decompressSegment(
     residual_error_bound: f32,
     decompressed_values: *ArrayList(f64),
 ) Error!void {
-    const slope = candidateSlope(segment_metadata.lower_bound_slope, segment_metadata.upper_bound_slope);
+    const slope = candidateSlope(
+        segment_metadata.lower_bound_slope,
+        segment_metadata.upper_bound_slope,
+    );
     for (start_index..end_index) |i| {
         // Semantic part.
         const base_value = slope * @as(f64, @floatFromInt(
@@ -656,10 +788,8 @@ fn decompressSegment(
         )) + segment_metadata.intercept;
 
         // Residual part.
-        const decompressed_value = if (residuals.len > 0)
-            base_value + dequantizeResidual(residuals[i], residual_error_bound)
-        else
-            base_value;
+        const decompressed_value = base_value +
+            dequantizeResidual(residuals[i], residual_error_bound);
 
         try decompressed_values.append(allocator, decompressed_value);
     }
@@ -674,7 +804,7 @@ fn dequantizeResidual(quantized_residual: i64, residual_error_bound: f32) f64 {
     return bucket + (@as(f64, residual_error_bound) / 2.0);
 }
 
-test "SHRINK stores shifted residuals as raw u64 values" {
+test "SHRINK bit-packs shifted residuals" {
     const allocator = testing.allocator;
     const residuals = [_]i64{ -4, -1, -4, 3 };
     const expected_stored = [_]u64{ 0, 3, 0, 7 };
@@ -683,8 +813,8 @@ test "SHRINK stores shifted residuals as raw u64 values" {
     defer compressed_values.deinit(allocator);
     try writeResiduals(allocator, &residuals, 0.25, &compressed_values);
 
-    const expected_size = @sizeOf(f32) + @sizeOf(i64) + @sizeOf(usize) +
-        residuals.len * @sizeOf(u64);
+    // The largest shifted value, 7, needs 3 bits, so 4 values fill 2 bytes.
+    const expected_size = @sizeOf(f32) + @sizeOf(i64) + @sizeOf(usize) + @sizeOf(u8) + 2;
     try testing.expectEqual(expected_size, compressed_values.items.len);
 
     var stored = ArrayList(u64).empty;
@@ -756,9 +886,7 @@ test "SHRINK can compress and decompress bounded values with positive error boun
         .SinusoidalFunction,
     };
 
-    // This function evaluates SimPiece using all data distribution stored in
-    // `data_distribution` with a positive error bound ranging from [1e-4, 1)*range
-    // of the generated uncompressed time series.
+    // Check SHRINK on generated data with positive error bounds.
     try tester.testErrorBoundedCompressionMethod(
         allocator,
         Method.Shrink,
@@ -895,4 +1023,213 @@ test "SHRINK candidateSlope stays within cone bounds across a range of inputs" {
         try testing.expect(slope >= pair[0] - 1e-9);
         try testing.expect(slope <= pair[1] + 1e-9);
     }
+}
+
+test "SHRINK rejects infinite and oversized values at any position" {
+    const allocator = testing.allocator;
+    for ([_]f64{ math.inf(f64), -math.inf(f64), 1e308, -1e308 }) |bad_value| {
+        var compressed_values = ArrayList(u8).empty;
+        defer compressed_values.deinit(allocator);
+        try testing.expectError(Error.UnsupportedInput, compress(
+            allocator,
+            &[_]f64{ 0, bad_value },
+            &compressed_values,
+            \\ {"abs_error_bound": 0.1}
+            ,
+        ));
+    }
+}
+
+test "SHRINK handles extreme error bounds without overflowing" {
+    const allocator = testing.allocator;
+    var compressed_values = ArrayList(u8).empty;
+    defer compressed_values.deinit(allocator);
+
+    // An interval longer than any `usize`.
+    try compress(allocator, &[_]f64{ 1, 2 }, &compressed_values,
+        \\ {"base_error_bound": 1e30, "residual_error_bound": 0.1}
+    );
+
+    // A bucket index outside `i64`.
+    try testing.expectError(Error.UnsupportedInput, compress(
+        allocator,
+        &[_]f64{ 0.123, 1.456 },
+        &compressed_values,
+        \\ {"base_error_bound": 0.5, "residual_error_bound": 1e-30}
+        ,
+    ));
+
+    // Bucket indices that fit in `i64` while their difference does not.
+    compressed_values.clearRetainingCapacity();
+    try writeResiduals(
+        allocator,
+        &[_]i64{ math.maxInt(i64), math.minInt(i64) },
+        1,
+        &compressed_values,
+    );
+    var stored = ArrayList(u64).empty;
+    defer stored.deinit(allocator);
+    var offset: usize = 0;
+    _ = try readResiduals(allocator, compressed_values.items, &offset, &stored);
+    try testing.expectEqualSlices(u64, &[_]u64{ math.maxInt(u64), 0 }, stored.items);
+}
+
+test "SHRINK sliding range matches a full scan" {
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(7);
+    const random = prng.random();
+
+    var values: [300]f64 = undefined;
+    for (&values) |*value| value.* = random.float(f64);
+
+    for ([_]usize{ 1, 7, 64, 300 }) |length| {
+        var window: SlidingRange = .{};
+        defer window.deinit(allocator);
+        var start: usize = 0;
+        while (start < values.len) : (start += random.intRangeAtMost(usize, 1, 90)) {
+            const end = @min(values.len, start + length);
+            try testing.expectEqual(
+                computeRange(values[start..end]),
+                try window.advance(allocator, &values, start, end),
+            );
+        }
+    }
+}
+
+test "SHRINK adaptive error bound stays positive for small amplitudes" {
+    try testing.expect(adaptiveErrorBound(0.1, 0, 1e-12) > 0.1);
+}
+
+test "SHRINK stores constant data below its raw size" {
+    const allocator = testing.allocator;
+    var uncompressed_values: [500]f64 = undefined;
+    @memset(&uncompressed_values, 7.0);
+
+    var compressed_values = ArrayList(u8).empty;
+    defer compressed_values.deinit(allocator);
+    try compress(allocator, &uncompressed_values, &compressed_values,
+        \\ {"abs_error_bound": 0.1}
+    );
+
+    try testing.expect(compressed_values.items.len < uncompressed_values.len);
+}
+
+test "SHRINK rejects malformed streams" {
+    const allocator = testing.allocator;
+    var compressed_values = ArrayList(u8).empty;
+    defer compressed_values.deinit(allocator);
+    try compress(allocator, &[_]f64{ 1, 5, 2, 8, 3 }, &compressed_values,
+        \\ {"abs_error_bound": 0.1}
+    );
+
+    var decompressed_values = ArrayList(f64).empty;
+    defer decompressed_values.deinit(allocator);
+    for (0..compressed_values.items.len) |length| {
+        decompressed_values.clearRetainingCapacity();
+        try testing.expectError(
+            Error.CorruptedCompressedData,
+            decompress(allocator, compressed_values.items[0..length], &decompressed_values),
+        );
+    }
+
+    // Offsets follow `writeBase` and `writeShiftedResiduals`.
+    const segments_count: usize = @intCast(
+        mem.readInt(u64, compressed_values.items[0..8], .little),
+    );
+    const series_length_offset = 8 + segments_count * 32;
+    const count_offset = series_length_offset + 8 + 4 + 8;
+    const corruptions = [_]struct { offset: usize, byte: u8 }{
+        .{ .offset = 0, .byte = 0 }, // No segments.
+        .{ .offset = 8, .byte = 1 }, // First segment does not start at 0.
+        .{ .offset = series_length_offset, .byte = 6 }, // Fewer residuals than values.
+        .{ .offset = count_offset, .byte = 4 }, // Residual count below the series length.
+        .{ .offset = count_offset + 8, .byte = 0 }, // Bit width too small.
+        .{ .offset = count_offset + 8, .byte = 65 }, // Bit width too large.
+    };
+    for (corruptions) |corruption| {
+        const corrupted = try allocator.dupe(u8, compressed_values.items);
+        defer allocator.free(corrupted);
+        corrupted[corruption.offset] = corruption.byte;
+        decompressed_values.clearRetainingCapacity();
+        try testing.expectError(
+            Error.CorruptedCompressedData,
+            decompress(allocator, corrupted, &decompressed_values),
+        );
+    }
+}
+
+test "SHRINK rebuild requires exactly the extracted arrays" {
+    const allocator = testing.allocator;
+    var compressed_values = ArrayList(u8).empty;
+    defer compressed_values.deinit(allocator);
+    try compress(allocator, &[_]f64{ 1, 5, 2, 8, 3 }, &compressed_values,
+        \\ {"abs_error_bound": 0.1}
+    );
+
+    var indices = ArrayList(u64).empty;
+    defer indices.deinit(allocator);
+    var coefficients = ArrayList(f64).empty;
+    defer coefficients.deinit(allocator);
+    try extract(allocator, compressed_values.items, &indices, &coefficients);
+
+    var rebuilt_values = ArrayList(u8).empty;
+    defer rebuilt_values.deinit(allocator);
+    try rebuild(allocator, indices.items, coefficients.items, &rebuilt_values);
+    try testing.expectEqualSlices(u8, compressed_values.items, rebuilt_values.items);
+
+    try indices.append(allocator, 0);
+    try coefficients.append(allocator, 0);
+    const index_count = indices.items.len - 1;
+    const coefficient_count = coefficients.items.len - 1;
+    const wrong_lengths = [_][2]usize{
+        .{ index_count - 1, coefficient_count },
+        .{ index_count + 1, coefficient_count },
+        .{ index_count, coefficient_count - 1 },
+        .{ index_count, coefficient_count + 1 },
+    };
+    for (wrong_lengths) |lengths| {
+        rebuilt_values.clearRetainingCapacity();
+        try testing.expectError(Error.CorruptedCompressedData, rebuild(
+            allocator,
+            indices.items[0..lengths[0]],
+            coefficients.items[0..lengths[1]],
+            &rebuilt_values,
+        ));
+    }
+}
+
+test "SHRINK rebuilds from indices converted to f64 and back" {
+    const allocator = testing.allocator;
+    var compressed_values = ArrayList(u8).empty;
+    defer compressed_values.deinit(allocator);
+    // The falling values leave negative residuals, so the minimum residual is negative.
+    try compress(allocator, &[_]f64{ 9, 4, 7, 1, 3 }, &compressed_values,
+        \\ {"abs_error_bound": 0.1}
+    );
+
+    var indices = ArrayList(u64).empty;
+    defer indices.deinit(allocator);
+    var coefficients = ArrayList(f64).empty;
+    defer coefficients.deinit(allocator);
+    try extract(allocator, compressed_values.items, &indices, &coefficients);
+
+    var offset: usize = 0;
+    var base_segments_metadata = ArrayList(SegmentMetadata).empty;
+    defer base_segments_metadata.deinit(allocator);
+    _ = try readBase(allocator, compressed_values.items, &offset, &base_segments_metadata);
+    var stored = ArrayList(u64).empty;
+    defer stored.deinit(allocator);
+    const header = try readResiduals(allocator, compressed_values.items, &offset, &stored);
+    try testing.expect(header.minimum_residual < 0);
+
+    // Other TerseTS methods take `f64`, so combining them converts the indices by value.
+    for (indices.items) |*index| {
+        const as_float: f64 = @floatFromInt(index.*);
+        index.* = @intFromFloat(as_float);
+    }
+
+    var rebuilt_values = ArrayList(u8).empty;
+    defer rebuilt_values.deinit(allocator);
+    try rebuild(allocator, indices.items, coefficients.items, &rebuilt_values);
+    try testing.expectEqualSlices(u8, compressed_values.items, rebuilt_values.items);
 }

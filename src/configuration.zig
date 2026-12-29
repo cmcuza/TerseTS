@@ -88,6 +88,8 @@ pub const DecimalPrecision = struct {
 /// Examples:
 /// { "abs_error_bound": 0.1, "lambda": 0.1 }
 /// { "base_error_bound": 0.2, "residual_error_bound": 0.1, "lambda": 0.1 }
+///
+/// The residual bound is the maximum absolute error of a decompressed value.
 pub const ShrinkConfiguration = struct {
     abs_error_bound: ?f32 = null,
     base_error_bound: ?f32 = null,
@@ -290,6 +292,7 @@ pub fn defaultConfigurationBuilder(
         .Chimp128,
         .BitPackedDeltaEncoding,
         .Elf,
+        .ElfPlus,
         => try allocator.dupe(u8, "{}"),
 
         .Shrink => blk: {
@@ -656,4 +659,53 @@ test "parse EmptyConfiguration with extra field" {
         return;
     };
     unreachable;
+}
+
+test "parse valid ShrinkConfiguration forms" {
+    const allocator = std.testing.allocator;
+    const absolute = try parse(allocator, ShrinkConfiguration,
+        \\ {"abs_error_bound": 0.1}
+    );
+    try testing.expectEqual(@as(?f32, 0.1), absolute.abs_error_bound);
+    try testing.expectEqual(@as(f32, 0.1), absolute.lambda);
+
+    const separate = try parse(allocator, ShrinkConfiguration,
+        \\ {"base_error_bound": 0.2, "residual_error_bound": 0.1, "lambda": 1.0}
+    );
+    try testing.expectEqual(@as(?f32, 0.2), separate.base_error_bound);
+    try testing.expectEqual(@as(?f32, 0.1), separate.residual_error_bound);
+    try testing.expectEqual(@as(f32, 1.0), separate.lambda);
+}
+
+test "parse invalid ShrinkConfiguration" {
+    const allocator = std.testing.allocator;
+    const invalid_configurations = [_][]const u8{
+        "{}",
+        \\ {"base_error_bound": 0.2}
+        ,
+        \\ {"residual_error_bound": 0.1}
+        ,
+        \\ {"abs_error_bound": 0.1, "base_error_bound": 0.2}
+        ,
+        \\ {"abs_error_bound": 0.1, "residual_error_bound": 0.2}
+        ,
+        \\ {"abs_error_bound": 0.0}
+        ,
+        \\ {"base_error_bound": -0.2, "residual_error_bound": 0.1}
+        ,
+        \\ {"base_error_bound": 0.2, "residual_error_bound": 0.0}
+        ,
+        \\ {"abs_error_bound": 0.1, "lambda": 0.0}
+        ,
+        \\ {"abs_error_bound": 0.1, "lambda": 1.1}
+        ,
+        \\ {"abs_error_bound": 0.1, "unknown": 1}
+        ,
+    };
+    for (invalid_configurations) |invalid_configuration| {
+        try testing.expectError(
+            error.InvalidConfiguration,
+            parse(allocator, ShrinkConfiguration, invalid_configuration),
+        );
+    }
 }

@@ -55,6 +55,7 @@ pub enum Method {
     LargestTriangleThreeBuckets,
     Elf,
     Camel,
+    ElfPlus,
     Shrink,
 }
 
