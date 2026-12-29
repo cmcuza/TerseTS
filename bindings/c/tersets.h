@@ -38,6 +38,7 @@ enum Method {
   Elf                           = 26,
   Camel                         = 27,
   ElfPlus                        = 28,
+  Shrink                        = 29,
 };
 
 // A pointer to uncompressed values and the number of values.

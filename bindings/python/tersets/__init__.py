@@ -163,6 +163,7 @@ class Method(Enum):
     Elf = 26
     Camel = 27
     ElfPlus = 28
+    Shrink = 29
 
 
 # Public API.

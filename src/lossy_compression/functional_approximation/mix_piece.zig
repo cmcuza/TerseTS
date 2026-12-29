@@ -621,8 +621,10 @@ fn computeSegmentsMetadata(
 
     // The quantization can only be done using the original error bound. Afterwards, we add
     // `shared_structs.ErrorBoundMargin` to avoid exceeding the error bound during decompression.
-    var quantized_intercept_floor = quantizeFloor(uncompressed_values[0], error_bound) +
-        shared_structs.ErrorBoundMargin;
+    var quantized_intercept_floor = shared_functions.quantizeFloor(
+        uncompressed_values[0],
+        error_bound,
+    ) + shared_structs.ErrorBoundMargin;
 
     var quantized_intercept_ceil = quantizeCeil(uncompressed_values[0], error_bound) +
         shared_structs.ErrorBoundMargin;
@@ -731,10 +733,14 @@ fn computeSegmentsMetadata(
             // Reset for next segment.
             start_point = end_point;
 
-            quantized_intercept_floor = quantizeFloor(start_point.value, error_bound) +
-                shared_structs.ErrorBoundMargin;
-            quantized_intercept_ceil = quantizeCeil(start_point.value, error_bound) +
-                shared_structs.ErrorBoundMargin;
+            quantized_intercept_floor = shared_functions.quantizeFloor(
+                start_point.value,
+                error_bound,
+            ) + shared_structs.ErrorBoundMargin;
+            quantized_intercept_ceil = quantizeCeil(
+                start_point.value,
+                error_bound,
+            ) + shared_structs.ErrorBoundMargin;
 
             upper_bound_slope_floor = math.floatMax(f64);
             lower_bound_slope_floor = -math.floatMax(f64);
@@ -829,7 +835,9 @@ fn mergeSegmentsMetadata(
     defer single_segment_groups.deinit(allocator);
 
     // Group segments by their quantized intercept value.
-    var segments_by_intercept = shared_structs.HashMapf64(ArrayList(shared_structs.SegmentMetadata)).init(allocator);
+    var segments_by_intercept = shared_structs.HashMapf64(
+        ArrayList(shared_structs.SegmentMetadata),
+    ).init(allocator);
     defer {
         // Clean up all ArrayLists within the HashMap.
         var iterator = segments_by_intercept.iterator();
@@ -841,7 +849,7 @@ fn mergeSegmentsMetadata(
 
     // Populate the HashMap with segments grouped by their quantized intercept value.
     for (segments_metadata.items) |segment_metadata| {
-        try sp.appendSegmentMetadata(
+        try shared_functions.appendSegmentMetadata(
             allocator,
             &segments_by_intercept,
             segment_metadata,
@@ -859,7 +867,7 @@ fn mergeSegmentsMetadata(
             shared_structs.SegmentMetadata,
             segments_same_intercept_val.items,
             {},
-            sp.compareMetadataBySlope,
+            shared_functions.compareMetadataBySlope,
         );
 
         // Initialize the first group with the first segment.
@@ -948,7 +956,7 @@ fn mergeSegmentsMetadata(
         shared_structs.SegmentMetadata,
         single_segment_groups.items,
         {},
-        sp.compareMetadataBySlope,
+        shared_functions.compareMetadataBySlope,
     );
 
     // For cross-intercept grouping, track both intercept and indices values for each segment.
@@ -1054,21 +1062,21 @@ fn mergeSegmentsMetadata(
         shared_structs.SegmentMetadata,
         same_intercept_groups.items,
         {},
-        sp.compareMetadataByStartIndex,
+        shared_functions.compareMetadataByStartIndex,
     );
 
     mem.sort(
         shared_structs.SegmentMetadata,
         cross_intercept_groups.items,
         {},
-        sp.compareMetadataByStartIndex,
+        shared_functions.compareMetadataByStartIndex,
     );
 
     mem.sort(
         shared_structs.SegmentMetadata,
         ungrouped_segments.items,
         {},
-        sp.compareMetadataByStartIndex,
+        shared_functions.compareMetadataByStartIndex,
     );
 }
 
@@ -1267,16 +1275,6 @@ fn createCompressedRepresentationUngroupedSegments(
         try shared_functions.appendValue(allocator, usize, segment.index - previous_index, compressed_values);
         previous_index = segment.index;
     }
-}
-
-/// Quantizes the given `value` by the specified `error_bound`. This process ensures that
-/// the quantized value remains within the error bound of the original value. If the
-/// `error_bound` is equal to zero, the value is directly returned.
-fn quantizeFloor(value: f64, error_bound: f32) f64 {
-    if (error_bound != 0) {
-        return @floor(value / error_bound) * error_bound;
-    }
-    return value;
 }
 
 /// Quantizes the given `value` by the specified `error_bound`. This process ensures that
