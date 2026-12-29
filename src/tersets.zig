@@ -30,6 +30,7 @@ const abc_linear_approximation = @import(
     "lossy_compression/functional_approximation/abc_linear_approximation.zig",
 );
 const sim_piece = @import("lossy_compression/functional_approximation/sim_piece.zig");
+const shrink = @import("lossy_compression/functional_approximation/shrink.zig");
 const mix_piece = @import("lossy_compression/functional_approximation/mix_piece.zig");
 const non_linear_approximation = @import(
     "lossy_compression/functional_approximation/non_linear_approximation.zig",
@@ -59,6 +60,7 @@ const chimp64 = @import("lossless_compression/chimp64.zig");
 const chimp128 = @import("lossless_compression/chimp128.zig");
 const elf = @import("lossless_compression/elf.zig");
 const lttb = @import("lossy_compression/line_simplification/largest_triangle_three_buckets.zig");
+const elf_plus = @import("lossless_compression/elf_plus.zig");
 
 const extractors = @import("utilities/extractors.zig");
 const tester = @import("tester.zig");
@@ -112,6 +114,8 @@ pub const Method = enum {
     LargestTriangleThreeBuckets,
     Elf,
     Camel,
+    ElfPlus,
+    Shrink,
     SerfXOR,
 };
 
@@ -189,6 +193,14 @@ pub fn compress(
         },
         .SimPiece => {
             try sim_piece.compress(
+                allocator,
+                uncompressed_values,
+                &compressed_values,
+                configuration,
+            );
+        },
+        .Shrink => {
+            try shrink.compress(
                 allocator,
                 uncompressed_values,
                 &compressed_values,
@@ -371,6 +383,14 @@ pub fn compress(
                 configuration,
             );
         },
+        .ElfPlus => {
+            try elf_plus.compress(
+                allocator,
+                uncompressed_values,
+                &compressed_values,
+                configuration,
+            );
+        },
     }
     try compressed_values.append(allocator, @backingInt(method));
     return compressed_values;
@@ -420,6 +440,9 @@ pub fn decompress(
         },
         .SimPiece => {
             try sim_piece.decompress(allocator, compressed_values_slice, &decompressed_values);
+        },
+        .Shrink => {
+            try shrink.decompress(allocator, compressed_values_slice, &decompressed_values);
         },
         .MixPiece => {
             try mix_piece.decompress(allocator, compressed_values_slice, &decompressed_values);
@@ -487,6 +510,9 @@ pub fn decompress(
         .Camel => {
             try camel.decompress(allocator, compressed_values_slice, &decompressed_values);
         },
+        .ElfPlus => {
+            try elf_plus.decompress(allocator, compressed_values_slice, &decompressed_values);
+        },
     }
 
     return decompressed_values;
@@ -548,6 +574,14 @@ pub fn extract(
         },
         .SimPiece => {
             try sim_piece.extract(
+                allocator,
+                compressed_values_slice,
+                indices,
+                coefficients,
+            );
+        },
+        .Shrink => {
+            try shrink.extract(
                 allocator,
                 compressed_values_slice,
                 indices,
@@ -652,6 +686,7 @@ pub fn extract(
         .MacaqueS,
         .MacaqueV,
         .Camel,
+        .ElfPlus,
         => {
             return Error.UnsupportedMethod;
         },
@@ -714,6 +749,14 @@ pub fn rebuild(
         },
         .SimPiece => {
             try sim_piece.rebuild(
+                allocator,
+                indices,
+                coefficients,
+                &compressed_values,
+            );
+        },
+        .Shrink => {
+            try shrink.rebuild(
                 allocator,
                 indices,
                 coefficients,
@@ -818,6 +861,7 @@ pub fn rebuild(
         .MacaqueS,
         .MacaqueV,
         .Camel,
+        .ElfPlus,
         => {
             return Error.UnsupportedMethod;
         },
@@ -865,7 +909,8 @@ test "extract and rebuild works for any compression method supported" {
             method == Method.MacaqueS or
             method == Method.MacaqueV or
             method == Method.Elf or
-            method == Method.Camel)
+            method == Method.Camel or
+            method == Method.ElfPlus)
         {
             // These compression methods are not supported for extraction
             // of the coefficients and indices. This is because even small

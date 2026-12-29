@@ -76,7 +76,11 @@ pub fn compress(
     // Sim-Piece Phase 2: Merge the `SegmentMetadata` that share the same intercept point.
     var merged_segments_metadata = ArrayList(shared_structs.SegmentMetadata).empty;
     defer merged_segments_metadata.deinit(allocator);
-    try mergeSegmentsMetadata(allocator, segments_metadata, &merged_segments_metadata);
+    try shared_functions.mergeSegmentsMetadata(
+        allocator,
+        segments_metadata,
+        &merged_segments_metadata,
+    );
 
     // Sim-Piece Phase 3: Populate the `SegmentMetadata` HashMap based on the intercept point.
     var merged_segments_metadata_map = shared_structs.HashMapf64(shared_structs.HashMapf64(ArrayList(usize))).init(allocator);
@@ -150,7 +154,7 @@ pub fn decompress(
         shared_structs.SegmentMetadata,
         segments_metadata.items,
         {},
-        compareMetadataByStartIndex,
+        shared_functions.compareMetadataByStartIndex,
     );
 
     var current_index: usize = 0;
@@ -338,7 +342,7 @@ fn computeSegmentsMetadata(
 
     // The quantization can only be done using the original error bound. Afterwards, we add
     // `tersets.ErrorBoundMargin` to avoid exceeding the error bound during decompression.
-    var quantized_intercept = quantize(uncompressed_values[0], error_bound) +
+    var quantized_intercept = shared_functions.quantizeFloor(uncompressed_values[0], error_bound) +
         shared_structs.ErrorBoundMargin;
 
     // The first point is already part of `current_segment`, the next point is at index one.
@@ -373,7 +377,7 @@ fn computeSegmentsMetadata(
             });
 
             start_point = end_point;
-            quantized_intercept = quantize(start_point.value, error_bound) +
+            quantized_intercept = shared_functions.quantizeFloor(start_point.value, error_bound) +
                 shared_structs.ErrorBoundMargin;
             upper_bound_slope = math.floatMax(f64);
             lower_bound_slope = -math.floatMax(f64);
@@ -405,119 +409,6 @@ fn computeSegmentsMetadata(
             .lower_bound_slope = lower_bound_slope,
         });
     }
-}
-
-/// Sim-Piece Phase 2. Merge the elements in `segments_metadata` using Alg. 2 and store the
-/// results in `merged_segments_metadata`. The segments are merged based on the intercept value.
-/// The `allocator` is used to allocate memory for the intermediate representations needed.
-fn mergeSegmentsMetadata(
-    allocator: Allocator,
-    segments_metadata: ArrayList(shared_structs.SegmentMetadata),
-    merged_segments_metadata: *ArrayList(shared_structs.SegmentMetadata),
-) !void {
-    var indices_array = ArrayList(usize).empty;
-    defer indices_array.deinit(allocator);
-
-    var segments_metadata_map = shared_structs.HashMapf64(ArrayList(shared_structs.SegmentMetadata)).init(allocator);
-    defer {
-        // Deinit all ArrayList instances within the HashMap before deinit it.
-        var iterator = segments_metadata_map.iterator();
-        while (iterator.next()) |entry| {
-            entry.value_ptr.*.deinit(allocator);
-        }
-        segments_metadata_map.deinit();
-    }
-
-    // Iteratively populate `segments_metadata_map` based on the quantized intercept values to
-    // find the common intercept between the segments. Segments with the same intercept
-    // can be merged if the upper and lower bounds of one segment are contained within the lower
-    // and upper bounds of the other segment.
-    for (segments_metadata.items) |segment_metadata| {
-        try appendSegmentMetadata(
-            allocator,
-            &segments_metadata_map,
-            segment_metadata,
-        );
-    }
-
-    var iterator = segments_metadata_map.iterator();
-    while (iterator.next()) |entry| {
-        const metadata_array = entry.value_ptr.*;
-
-        // Sort in asc order based on the lower bound's slope. Alg 2. Line 5. This enables finding
-        // the segments contained inside other segments and merge them.
-        mem.sort(
-            shared_structs.SegmentMetadata,
-            metadata_array.items,
-            {},
-            compareMetadataBySlope,
-        );
-
-        var merge_metadata: shared_structs.SegmentMetadata = .{
-            .start_index = 0.0,
-            .intercept = metadata_array.items[0].intercept,
-            .lower_bound_slope = metadata_array.items[0].lower_bound_slope,
-            .upper_bound_slope = metadata_array.items[0].upper_bound_slope,
-        };
-        try indices_array.append(allocator, metadata_array.items[0].start_index);
-
-        for (1..metadata_array.items.len) |index| {
-            const current_metadata = metadata_array.items[index];
-
-            if ((current_metadata.lower_bound_slope <= merge_metadata.upper_bound_slope) and
-                (current_metadata.upper_bound_slope >= merge_metadata.lower_bound_slope))
-            {
-                // The current segment metadata can be merged. Update the bounds's slopes.
-                try indices_array.append(allocator, current_metadata.start_index);
-                merge_metadata.lower_bound_slope = @max(
-                    merge_metadata.lower_bound_slope,
-                    current_metadata.lower_bound_slope,
-                );
-                merge_metadata.upper_bound_slope = @min(
-                    merge_metadata.upper_bound_slope,
-                    current_metadata.upper_bound_slope,
-                );
-            } else {
-                // The current segment metadata cannot be merged. Append the merged metadata and
-                // create a new one.
-                for (indices_array.items) |current_segment_index| {
-                    try merged_segments_metadata.append(allocator, .{
-                        .start_index = current_segment_index,
-                        .intercept = merge_metadata.intercept,
-                        .lower_bound_slope = merge_metadata.lower_bound_slope,
-                        .upper_bound_slope = merge_metadata.upper_bound_slope,
-                    });
-                }
-                indices_array.clearRetainingCapacity();
-                merge_metadata = .{
-                    .start_index = 0.0,
-                    .intercept = current_metadata.intercept,
-                    .lower_bound_slope = current_metadata.lower_bound_slope,
-                    .upper_bound_slope = current_metadata.upper_bound_slope,
-                };
-                try indices_array.append(allocator, current_metadata.start_index);
-            }
-        }
-
-        // Append the final merged segment metadata.
-        for (indices_array.items) |index| {
-            try merged_segments_metadata.append(allocator, .{
-                .start_index = index,
-                .intercept = merge_metadata.intercept,
-                .lower_bound_slope = merge_metadata.lower_bound_slope,
-                .upper_bound_slope = merge_metadata.upper_bound_slope,
-            });
-        }
-        indices_array.clearRetainingCapacity();
-    }
-
-    // This step is needed since the indices order is lost due to the HashMap.
-    mem.sort(
-        shared_structs.SegmentMetadata,
-        merged_segments_metadata.items,
-        {},
-        compareMetadataByStartIndex,
-    );
 }
 
 /// Sim-Piece Phase 3. Populate the `SegmentMetadata` HashMap from intercept points in
@@ -602,50 +493,6 @@ pub fn createCompressedRepresentation(
             }
         }
     }
-}
-
-/// Quantizes the given `value` by the specified `error_bound`. This process ensures that
-/// the quantized value remains within the error bound of the original value. If the
-/// `error_bound` is equal to zero, the value is directly returned.
-fn quantize(value: f64, error_bound: f32) f64 {
-    if (error_bound != 0) {
-        return @floor(value / error_bound) * error_bound;
-    }
-    return value;
-}
-
-/// Appends the `metadata` to the HashMap `metadata_map`. The `allocator` is used for allocating
-/// the memory for a new ArrayList if the `metadata.intercept` does not exist.
-pub fn appendSegmentMetadata(
-    allocator: Allocator,
-    metadata_map: *shared_structs.HashMapf64(
-        ArrayList(shared_structs.SegmentMetadata),
-    ),
-    metadata: shared_structs.SegmentMetadata,
-) !void {
-    const get_result = try metadata_map.getOrPut(metadata.intercept);
-    if (!get_result.found_existing) {
-        get_result.value_ptr.* = ArrayList(shared_structs.SegmentMetadata).empty;
-    }
-    try get_result.value_ptr.*.append(allocator, metadata);
-}
-
-/// Compares `metadata_one` and `metadata_two` by their lower bound slope.
-pub fn compareMetadataBySlope(
-    _: void,
-    metadata_one: shared_structs.SegmentMetadata,
-    metadata_two: shared_structs.SegmentMetadata,
-) bool {
-    return metadata_one.lower_bound_slope < metadata_two.lower_bound_slope;
-}
-
-/// Compares `metadata_one` and `metadata_two` by their start index.
-pub fn compareMetadataByStartIndex(
-    _: void,
-    metadata_one: shared_structs.SegmentMetadata,
-    metadata_two: shared_structs.SegmentMetadata,
-) bool {
-    return metadata_one.start_index < metadata_two.start_index;
 }
 
 /// Computes and stores in `decompressed_values` the decompress representation of the points from

@@ -162,7 +162,9 @@ class Method(Enum):
     LargestTriangleThreeBuckets = 25
     Elf = 26
     Camel = 27
-    SerfXOR = 28
+    ElfPlus = 28
+    Shrink = 29
+    SerfXOR = 30
 
 
 # Public API.
