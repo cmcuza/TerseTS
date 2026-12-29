@@ -393,12 +393,8 @@ pub fn testGeneratedLosslessCompression(
     }
 
     for (uncompressed_values.items, decompressed.items, 0..) |raw_value, decompressed_value, i| {
-        // Check if the decompressed value is within the error bound of the expected value.
-        // Cast the difference between raw and decompressed values to f32 before comparing
-        // to the `f32` error bound, to ignore insignificant differences below f32 precision.
-        // This prevents false test failures due to `f64` rounding noise.
-        const decompression_error: f32 = @floatCast(@abs(raw_value - decompressed_value));
-        if (decompression_error > 0.0) {
+        // Compare bits: a numeric difference misses NaN and signed-zero changes.
+        if (@as(u64, @bitCast(raw_value)) != @as(u64, @bitCast(decompressed_value))) {
             try testing.expectFmt(
                 "",
                 "Seed: {}, index {}, raw value {}, decompressed value {},\nwith data distribution: {s} \n previous raw value {}, next raw value {}\n",

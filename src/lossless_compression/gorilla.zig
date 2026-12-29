@@ -12,15 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Implementation of Gorilla floating-point time series compression method.
-//! This implements the data value compression for floating-point data, which
-//! XOR's each value with the previous one. The result is stored as a compact
-//! tuple including the leading-zero count, meaningful-bit count, followed by the
-//! meaningful bits.
-//!
-//! The XOR value compression is described in the original publication:
-//! Pelkonen et al., "Gorilla: A Fast, Scalable, In-Memory Time Series Database", VLDB 2015.
-//! https://doi.org/10.14778/2824032.2824078
+//! Gorilla lossless compression: each value is XORed with the previous one and only the window of
+//! meaningful bits is stored. Pelkonen et al., "Gorilla: A Fast, Scalable, In-Memory Time Series
+//! Database", VLDB 2015. https://doi.org/10.14778/2824032.2824078
 
 const std = @import("std");
 const mem = std.mem;
