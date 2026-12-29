@@ -53,7 +53,22 @@ pub fn compress(
 
     const error_bound: f32 = parsed_configuration.abs_error_bound;
 
-    const bucket_size: f64 = shared_functions.createQuantizationBucket(error_bound);
+    // Reconstruction adds a bucket multiple to a value as large as the series holds, so the bucket
+    // is narrowed by that rounding.
+    var largest_magnitude: f64 = 0;
+    for (uncompressed_values) |value| {
+        if (!math.isFinite(value) or @abs(value) > tester.max_test_value) {
+            return Error.UnsupportedInput;
+        }
+        largest_magnitude = @max(largest_magnitude, @abs(value));
+    }
+    var bucket_size: f64 = 0;
+    if (error_bound != 0) {
+        const spacing = math.nextAfter(f64, largest_magnitude, math.inf(f64)) - largest_magnitude;
+        const usable_bound = @as(f64, error_bound) - 2.0 * spacing;
+        if (usable_bound <= 0) return Error.UnsupportedInput;
+        bucket_size = shared_functions.createQuantizationBucket(@floatCast(usable_bound));
+    }
 
     //Intermediate quantized values.
     var quantized_values = ArrayList(u64).empty;
@@ -66,11 +81,9 @@ pub fn compress(
     // If the error_bound is zero, we compute the difference between the
     // value and the minimum value, ensuring all resulting integers are >= 0.
     // For non-zero error_bound, we apply fixed-width bucket quantization
-    // using the defined bucket size (1.998 * error_bound).
+    // using the bucket size above.
     var encoded_value: u64 = 0;
     for (uncompressed_values) |value| {
-        if (!math.isFinite(value) or @abs(value) > tester.max_test_value) return Error.UnsupportedInput;
-
         if (error_bound == 0.0) {
             // Quantization for the lossless case.
             // This case is not defined in the paper, but we implement it
@@ -427,4 +440,26 @@ test "check serf-qt configuration parsing" {
         &compressed_values,
         method_configuration,
     );
+}
+
+test "serf-qt keeps the error bound where f64 spacing is coarse" {
+    const allocator = testing.allocator;
+    // Near 7e13 neighbouring `f64` values are 0.0156 apart, far more than the bucket's margin.
+    var prng = std.Random.DefaultPrng.init(3);
+    const random = prng.random();
+    var uncompressed_values: [20000]f64 = undefined;
+    for (&uncompressed_values) |*value| value.* = -7.2e13 + random.float(f64) * 1e9;
+
+    var compressed_values = ArrayList(u8).empty;
+    defer compressed_values.deinit(allocator);
+    try compress(allocator, &uncompressed_values, &compressed_values,
+        \\{"abs_error_bound": 1.01}
+    );
+    var decompressed_values = ArrayList(f64).empty;
+    defer decompressed_values.deinit(allocator);
+    try decompress(allocator, compressed_values.items, &decompressed_values);
+
+    for (uncompressed_values, decompressed_values.items) |original, decompressed| {
+        try testing.expect(@abs(original - decompressed) <= @as(f32, 1.01));
+    }
 }
