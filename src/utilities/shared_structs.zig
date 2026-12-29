@@ -124,9 +124,64 @@ pub const leading_zero_bucket_index = [_]u3{
 /// value no real bucket can equal works; 65 matches the reference implementation.
 pub const no_reusable_leading_bucket: u7 = 65;
 
-/// Creates a `BitWriter` which allows for writing bits with Big Endian. The code for `BitWriter` was
-/// originally copied from Zig's MIT licensed standard library as suggested in GitHub PR 24614 since
-/// it was removed in Zig 0.15.1. The code has since been modified to simplify its use in TerseTS.
+/// Mantissa width of an `f64`.
+pub const mantissa_bits: u6 = 52;
+
+/// Bias of the `f64` exponent field.
+pub const exponent_bias: i32 = 1023;
+
+/// Mask of the `f64` exponent field, applied after shifting out the mantissa.
+pub const exponent_mask: u64 = 0x7ff;
+
+/// Digit count the Elf family reports for a value with no short exact decimal form.
+pub const maximum_significant_digits: u8 = 17;
+
+/// Step limit of the Elf family's significant-digit search.
+pub const maximum_scale_iterations: u8 = 22;
+
+/// Smallest value that `@intFromFloat` cannot truncate into an `i64`.
+pub const maximum_safe_int_float: f64 = 0x1p63;
+
+/// ceil(alpha * log2(10)) for alpha in [0, 20]: the binary bits needed for alpha decimal digits.
+pub const f_alpha_table = [_]u8{
+    0,  4,  7,  10, 14, 17, 20, 24, 27, 30,
+    34, 37, 40, 44, 47, 50, 54, 57, 60, 64,
+    67,
+};
+
+/// 10^i for i in [0, 20].
+pub const power_of_10_table = [_]f64{
+    1.0,    1.0e1,  1.0e2,  1.0e3,  1.0e4,  1.0e5,  1.0e6,
+    1.0e7,  1.0e8,  1.0e9,  1.0e10, 1.0e11, 1.0e12, 1.0e13,
+    1.0e14, 1.0e15, 1.0e16, 1.0e17, 1.0e18, 1.0e19, 1.0e20,
+};
+
+/// 10^-i for i in [0, 20].
+pub const negative_power_of_10_table = [_]f64{
+    1.0,     1.0e-1,  1.0e-2,  1.0e-3,  1.0e-4,  1.0e-5,  1.0e-6,
+    1.0e-7,  1.0e-8,  1.0e-9,  1.0e-10, 1.0e-11, 1.0e-12, 1.0e-13,
+    1.0e-14, 1.0e-15, 1.0e-16, 1.0e-17, 1.0e-18, 1.0e-19, 1.0e-20,
+};
+
+/// Leading-zero bucket of the Elf family's end-of-stream header: 24 leading zeros.
+pub const elf_end_marker_lead_index: u3 = 7;
+
+/// Center field of the Elf family's end-of-stream header. It means 64 center bits, which cannot
+/// follow 24 leading zeros, so no value produces this header.
+pub const elf_end_marker_center_raw: u6 = 0;
+
+/// State carried between values by `shared_functions.xorCompress` and `xorDecompress`. The bucket
+/// fields are null until a bucket is written.
+pub const XorState = struct {
+    stored_value_prime: u64,
+    stored_leading_zeros: ?u6,
+    stored_trailing_zeros: ?u6,
+};
+
+/// Creates a `BitWriter` which allows for writing bits with Big Endian. The code for `BitWriter`
+/// was originally copied from Zig's MIT licensed standard library as suggested in GitHub PR 24614
+/// since it was removed in Zig 0.15.1. The code has since been modified to simplify its use in
+/// TerseTS.
 pub const BitWriter = struct {
     allocator: Allocator,
     bytes: *ArrayList(u8),
@@ -245,7 +300,10 @@ pub const BulkBitWriter = struct {
         }
         // Fill `acc` with the top `room` bits of `value`, flush 8 bytes, keep the remainder.
         const rest = n - room;
-        self.acc = if (room == 64) bits else (self.acc << @intCast(room)) | (bits >> @intCast(rest));
+        self.acc = if (room == 64)
+            bits
+        else
+            (self.acc << @intCast(room)) | (bits >> @intCast(rest));
         var buffer: [8]u8 = undefined;
         std.mem.writeInt(u64, &buffer, self.acc, .big);
         try self.bytes.appendSlice(self.allocator, &buffer);

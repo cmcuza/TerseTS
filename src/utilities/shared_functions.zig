@@ -43,7 +43,8 @@ pub fn computeRMSE(uncompressed_values: []const f64, seg_start: usize, seg_end: 
         return Error.UnsupportedInput;
     }
     // Calculate the slope and intercept of the line connecting the start and end points.
-    const slope: f64 = (uncompressed_values[seg_end] - uncompressed_values[seg_start]) / (seg_len - 1);
+    const rise = uncompressed_values[seg_end] - uncompressed_values[seg_start];
+    const slope: f64 = rise / (seg_len - 1);
     const intercept = uncompressed_values[seg_start];
     var sse: f64 = 0;
     var i: usize = seg_start;
@@ -60,7 +61,12 @@ pub fn computeRMSE(uncompressed_values: []const f64, seg_start: usize, seg_end: 
 }
 
 /// Append `value` of `type` determined at compile time to `compressed_values`.
-pub fn appendValue(allocator: Allocator, comptime T: type, value: T, compressed_values: *ArrayList(u8)) !void {
+pub fn appendValue(
+    allocator: Allocator,
+    comptime T: type,
+    value: T,
+    compressed_values: *ArrayList(u8),
+) !void {
     // Compile-time type check
     switch (@TypeOf(value)) {
         u64, i64, f64, usize => {
@@ -92,7 +98,8 @@ pub fn appendValueAndIndexToArrayList(
     try compressed_values.appendSlice(allocator, indexAsBytes[0..]);
 }
 
-/// Read a value of type `T` from `values` starting at `*offset`, advancing `*offset` by `@sizeOf(T)`.
+/// Read a value of type `T` from `values` starting at `*offset`, advancing `*offset` by
+/// `@sizeOf(T)`.
 pub fn readOffsetValue(comptime T: type, values: []const u8, offset: *usize) Error!T {
     const offset_delta = @sizeOf(T);
     if (values.len - offset.* < offset_delta) return Error.UnsupportedInput;
@@ -124,19 +131,28 @@ pub fn testRMSEisWithinErrorBound(
 /// line between the values at `seg_start` and `seg_end` in `uncompressed_values`, then
 /// calculates the maximum absolute difference between the actual values and the predicted
 /// values (from the fitted line) for all indices in the segment `[seg_start, seg_end]`.
-pub fn computeMaxAbsoluteError(uncompressed_values: []const f64, seg_start: usize, seg_end: usize) f64 {
+pub fn computeMaxAbsoluteError(
+    uncompressed_values: []const f64,
+    seg_start: usize,
+    seg_end: usize,
+) f64 {
     const seg_len: f64 = @floatFromInt(seg_end - seg_start + 1);
     if (seg_len <= 2) return 0.0; // If the segment has less than 3 points, return zero error.
 
-    const slope: f64 = (uncompressed_values[seg_end] - uncompressed_values[seg_start]) / (seg_len - 1);
-    const intercept: f64 = uncompressed_values[seg_start] - slope * @as(f64, @floatFromInt(seg_start));
+    const rise = uncompressed_values[seg_end] - uncompressed_values[seg_start];
+    const slope: f64 = rise / (seg_len - 1);
+    const intercept: f64 = uncompressed_values[seg_start] - slope * @as(
+        f64,
+        @floatFromInt(seg_start),
+    );
 
     // Calculate the maximum absolute error of the segment.
     var linf: f64 = 0;
     var i = seg_start;
     while (i <= seg_end) : (i += 1) {
         const pred = slope * @as(f64, @floatFromInt(i)) + intercept; // Predicted value.
-        const diff = @abs(uncompressed_values[i] - pred); // Difference between actual and predicted.
+        // Difference between actual and predicted.
+        const diff = @abs(uncompressed_values[i] - pred);
         linf = @max(diff, linf);
     }
 
@@ -222,7 +238,11 @@ pub fn decodeZigZag(value: u64) i64 {
 /// commonly used in data compression. The memory `allocator` is used to allocate the resulting
 /// encoded data. The function returns an `ArrayList(u8)` containing the encoded data, or an error
 /// if the input is unsupported or if memory allocation fails.
-pub fn encodeEliasGamma(allocator: Allocator, values: []const u64, encoded_values: *ArrayList(u8)) !void {
+pub fn encodeEliasGamma(
+    allocator: Allocator,
+    values: []const u64,
+    encoded_values: *ArrayList(u8),
+) !void {
     var bit_writer = try shared_structs.BitWriter.init(allocator, encoded_values);
 
     for (values) |value| {
@@ -333,17 +353,21 @@ pub fn ensureIndexWithinLength(index: u64, len: u64) Error!void {
 
 /// Helper function to ensure that the `offset` stays in-bounds of the `total_bytes_available`
 /// when the `required_bytes` are read. If not, returns `Error.CorruptedCompressedData`.
-pub fn ensureEnoughBytesAreAvailable(total_bytes_available: []const u8, offset: u64, required_bytes: u64) Error!void {
+pub fn ensureEnoughBytesAreAvailable(
+    total_bytes_available: []const u8,
+    offset: u64,
+    required_bytes: u64,
+) Error!void {
     if (offset + required_bytes > total_bytes_available.len)
         return Error.CorruptedCompressedData;
 }
 
-/// Write a u64 `value` with `bit_writer` to a bit stream using a compact bit-packed encoding scheme.
-/// The encoding uses 2 header bits to indicate how many bits are required to represent `value`:
-/// 00 is 8 bits, 01 is 16 bits, 10 is 32 bits, and 11 is 64 bits. This encoding reduces the total
-/// number of bits when most values are small. The `WriterType` is the type of the underlying writer
-/// used by `bit_writer`. `bit_writer` is a pointer to the initialized `BitWriter` that receives the
-/// encoded bits. The function returns an error if any occurrs.
+/// Write a u64 `value` with `bit_writer` to a bit stream using a compact bit-packed encoding
+/// scheme. The encoding uses 2 header bits to indicate how many bits are required to represent
+/// `value`: 00 is 8 bits, 01 is 16 bits, 10 is 32 bits, and 11 is 64 bits. This encoding reduces
+/// the total number of bits when most values are small. The `WriterType` is the type of the
+/// underlying writer used by `bit_writer`. `bit_writer` is a pointer to the initialized `BitWriter`
+/// that receives the encoded bits. The function returns an error if any occurrs.
 pub fn bitpackU64(
     comptime WriterType: type,
     value: u64,
@@ -382,11 +406,15 @@ pub fn bitsNeededUnsigned(value: u64) u8 {
 
 /// Return the absolute area of the triangle defined by three points. The points are represented as
 /// `DiscretePoint` structs, which contain an `index` and a `value`. The `index` represents the
-/// position of the point in the original uncompressed series, while the `value` represents the value
-/// of the point. The function calculates the area using the formula for the area of a triangle given
-/// by three points in a 2D plane, where the x-coordinate is given by the `index` and the y-coordinate
-/// is given by the `value`. The function returns the absolute value of the area.
-pub fn calculateTriangleArea(left_point: shared_structs.DiscretePoint, central_point: shared_structs.DiscretePoint, right_point: shared_structs.DiscretePoint) f64 {
+/// position of the point in the original uncompressed series, while the `value` represents the
+/// value of the point. The function calculates the area using the formula for the area of a
+/// triangle given by three points in a 2D plane, where the x-coordinate is given by the `index` and
+/// the y-coordinate is given by the `value`. The function returns the absolute value of the area.
+pub fn calculateTriangleArea(
+    left_point: shared_structs.DiscretePoint,
+    central_point: shared_structs.DiscretePoint,
+    right_point: shared_structs.DiscretePoint,
+) f64 {
     const x1: f64 = @floatFromInt(left_point.index);
     const y1: f64 = left_point.value;
     const x2: f64 = @floatFromInt(central_point.index);
@@ -408,11 +436,290 @@ pub fn leadingZeroBucketIndex(leading_zeros: u6) u3 {
 /// marker whose meaningful-bit count is 0, preceded by `ring_slot_bits` zero bits for the ring
 /// slot (0 for Chimp64). Real values always store at least one meaningful bit, so a count of 0
 /// unambiguously ends the stream and the decoder needs no explicit value count.
-pub fn writeChimpEndMarker(bit_writer: *shared_structs.BulkBitWriter, ring_slot_bits: u16) Error!void {
+pub fn writeChimpEndMarker(
+    bit_writer: *shared_structs.BulkBitWriter,
+    ring_slot_bits: u16,
+) Error!void {
     try bit_writer.writeBits(@as(u2, 0b01), 2);
     if (ring_slot_bits > 0) try bit_writer.writeBits(@as(u7, 0), ring_slot_bits);
     try bit_writer.writeBits(@as(u3, 0), shared_structs.leading_zero_bucket_bits);
     try bit_writer.writeBits(@as(u6, 0), 6);
+}
+
+/// Return the significand position of `value_abs`, plus `is_negative_power_of_ten` for the
+/// 10^-i corner case where erasing would not preserve that position (paper Theorem 3).
+pub fn significandPosition(value_abs: f64) struct {
+    position: i16,
+    is_negative_power_of_ten: bool,
+} {
+    if (value_abs >= 1.0) {
+        // Find i such that 10^i <= value_abs < 10^(i+1), so significand position = i >= 0.
+        for (0..shared_structs.power_of_10_table.len - 1) |i| {
+            if (value_abs < shared_structs.power_of_10_table[i + 1]) {
+                return .{ .position = @intCast(i), .is_negative_power_of_ten = false };
+            }
+        }
+    } else {
+        // Find i such that 10^-i <= value_abs < 10^-(i-1), so significand position = -i.
+        // is_negative_power_of_ten fires when value_abs lands exactly on the lower boundary.
+        for (1..shared_structs.negative_power_of_10_table.len) |i| {
+            if (value_abs >= shared_structs.negative_power_of_10_table[i]) {
+                return .{
+                    .position = -@as(i16, @intCast(i)),
+                    .is_negative_power_of_ten = value_abs ==
+                        shared_structs.negative_power_of_10_table[i],
+                };
+            }
+        }
+    }
+    // Fallback for values outside the tables (|value| >= 10^20 or |value| < 10^-20).
+    // is_negative_power_of_ten must stay true only for exact negative powers (value = 10^-i, i >
+    // 0), so guard on log10v < 0: a large positive power like 1e12 also has integral log10 but is
+    // NOT the 10^-i corner case and must not be flagged (that would wrongly force beta_star = 0).
+    const log10v = @log10(value_abs);
+    return .{
+        .position = @intFromFloat(@floor(log10v)),
+        .is_negative_power_of_ten = (log10v < 0 and log10v == @floor(log10v)),
+    };
+}
+
+/// Return f(alpha) for `alpha`, reading `f_alpha_table` when it is in range.
+pub fn getFAlpha(alpha: i32) i32 {
+    if (alpha >= shared_structs.f_alpha_table.len) {
+        // Rare: alpha > 20 happens for very small values (|value| < 1e-10). When this hits,
+        // the `eraser`'s downstream `eraseBits > 4` check usually routes to no-erase.
+        return @intFromFloat(@ceil(@as(f64, @floatFromInt(alpha)) * @log2(@as(f64, 10.0))));
+    }
+    return @as(i32, shared_structs.f_alpha_table[@intCast(alpha)]);
+}
+
+/// Return 10^`i`, reading `power_of_10_table` when `i` is in range.
+pub fn getPositivePowerOfTen(i: i32) f64 {
+    if (i >= shared_structs.power_of_10_table.len) {
+        return math.pow(f64, 10.0, @floatFromInt(i));
+    }
+    return shared_structs.power_of_10_table[@intCast(i)];
+}
+
+/// Return 10^-`i`, reading `negative_power_of_10_table` when `i` is in range.
+pub fn getNegativePowerOfTen(i: i32) f64 {
+    if (i >= shared_structs.negative_power_of_10_table.len) {
+        return math.pow(f64, 10.0, -@as(f64, @floatFromInt(i)));
+    }
+    return shared_structs.negative_power_of_10_table[@intCast(i)];
+}
+
+/// Return `value` rounded away from zero to `alpha` decimal places.
+pub fn roundUp(value: f64, alpha: i32) f64 {
+    const scale = getPositivePowerOfTen(alpha);
+    if (value < 0) return @floor(value * scale) / scale;
+    return @ceil(value * scale) / scale;
+}
+
+/// Return the original value for an erased `value_prime` and its `beta_star`, inverting the Elf
+/// family's eraser. Returns `Error.CorruptedCompressedData` when the pair cannot come from a valid
+/// stream.
+pub fn restorer(value_prime: f64, beta_star: u8) Error!f64 {
+    // A corrupted stream can reconstruct 0, an infinity or NaN here, which would trap the
+    // `@intFromFloat` in `significandPosition`.
+    if (!math.isFinite(value_prime) or value_prime == 0.0) return Error.CorruptedCompressedData;
+
+    const significand_position = significandPosition(@abs(value_prime)).position;
+    if (beta_star == 0) {
+        // The value was 10^-negative_exponent, one significand position above value_prime
+        // (Theorem 3). The encoders only erase exponents in [0, 20].
+        const negative_exponent: i32 = -@as(i32, significand_position) - 1;
+        if (negative_exponent < 0 or
+            negative_exponent >= shared_structs.negative_power_of_10_table.len)
+        {
+            return Error.CorruptedCompressedData;
+        }
+        const restored_value = getNegativePowerOfTen(negative_exponent);
+        return if (value_prime < 0) -restored_value else restored_value;
+    }
+    // The encoders erase only when alpha is in [0, 20]. A larger alpha overflows `roundUp` to NaN.
+    const alpha: i32 = @as(i32, beta_star) - @as(i32, significand_position) - 1;
+    if (alpha < 0 or alpha >= shared_structs.f_alpha_table.len)
+        return Error.CorruptedCompressedData;
+    return roundUp(value_prime, alpha);
+}
+
+/// Write `value_prime_bits` to `bit_writer` as one of four XOR cases, updating `state` in place.
+/// Implements the paper's XOR_cmp.
+pub fn xorCompress(
+    bit_writer: *shared_structs.BulkBitWriter,
+    value_prime_bits: u64,
+    state: *shared_structs.XorState,
+) Error!void {
+    const xor_value = state.stored_value_prime ^ value_prime_bits;
+
+    // Case 01: identical value.
+    if (xor_value == 0) {
+        try bit_writer.writeBits(@as(u2, 0b01), 2);
+        return;
+    }
+
+    const exact_leading_zeros: u6 = @intCast(@clz(xor_value));
+    const exact_trailing_zeros: u6 = @intCast(@ctz(xor_value));
+    const leading_bucket_index = leadingZeroBucketIndex(exact_leading_zeros);
+    const new_leading_zeros = shared_structs.leading_zero_buckets[leading_bucket_index];
+
+    // Case 00: reuse the stored window, possible when the meaningful bits fit inside it.
+    if (state.stored_leading_zeros) |bucket_leading_zeros| {
+        if (state.stored_trailing_zeros) |bucket_trailing_zeros| {
+            if (new_leading_zeros == bucket_leading_zeros and
+                exact_trailing_zeros >= bucket_trailing_zeros)
+            {
+                const center_bits: u16 = shared_structs.bits_per_value -
+                    @as(u16, bucket_leading_zeros) - @as(u16, bucket_trailing_zeros);
+                const meaningful: u64 = xor_value >> bucket_trailing_zeros;
+                try bit_writer.writeBits(@as(u2, 0b00), 2);
+                try bit_writer.writeBits(meaningful, center_bits);
+                state.stored_value_prime = value_prime_bits;
+                return;
+            }
+        }
+    }
+
+    // Cases 10/11: write a new bucket. The top meaningful bit is always 1, so only
+    // `center_bits - 1` bits are stored and the decoder prepends it.
+    const center_bits: u16 = shared_structs.bits_per_value - @as(u16, new_leading_zeros) - @as(
+        u16,
+        exact_trailing_zeros,
+    );
+    const meaningful_bit_count: u16 = center_bits - 1;
+    // Two-step shift avoids `xor_value >> 64` UB when exact_trailing_zeros = 63 (center_bits = 1).
+    const meaningful: u64 = (xor_value >> exact_trailing_zeros) >> 1;
+
+    if (center_bits <= 16) {
+        // Case 10 (2 + 3 + 4 + (center-1) bits): center count fits in 4 bits.
+        // The mask & 0xf wraps `center_bits = 16` to 0; the decoder remaps 0 -> 16.
+        try bit_writer.writeBits(@as(u2, 0b10), 2);
+        try bit_writer.writeBits(leading_bucket_index, shared_structs.leading_zero_bucket_bits);
+        try bit_writer.writeBits(@as(u4, @intCast(center_bits & 0xf)), 4);
+        try bit_writer.writeBits(meaningful, meaningful_bit_count);
+    } else {
+        // Case 11 (2 + 3 + 6 + (center-1) bits): center count fits in 6 bits.
+        // The mask & 0x3f wraps `center_bits = 64` to 0; the decoder remaps 0 -> 64.
+        try bit_writer.writeBits(@as(u2, 0b11), 2);
+        try bit_writer.writeBits(leading_bucket_index, shared_structs.leading_zero_bucket_bits);
+        try bit_writer.writeBits(@as(u6, @intCast(center_bits & 0x3f)), 6);
+        try bit_writer.writeBits(meaningful, meaningful_bit_count);
+    }
+
+    state.stored_leading_zeros = new_leading_zeros;
+    state.stored_trailing_zeros = exact_trailing_zeros;
+    state.stored_value_prime = value_prime_bits;
+}
+
+/// Write the Elf family's end-of-stream marker with `bit_writer`: the codec's no-erase prefix,
+/// `no_erase_marker` in `marker_bits` bits, then a case-11 XOR header that no value produces.
+pub fn writeElfEndMarker(
+    bit_writer: *shared_structs.BulkBitWriter,
+    no_erase_marker: u2,
+    marker_bits: u16,
+) Error!void {
+    try bit_writer.writeBits(no_erase_marker, marker_bits);
+    try bit_writer.writeBits(@as(u2, 0b11), 2);
+    try bit_writer.writeBits(
+        shared_structs.elf_end_marker_lead_index,
+        shared_structs.leading_zero_bucket_bits,
+    );
+    try bit_writer.writeBits(shared_structs.elf_end_marker_center_raw, 6);
+}
+
+/// Read one XOR case from `bit_reader` and return the reconstructed value_prime bits, updating
+/// `state` in place. Returns null at the end-of-stream marker. Mirror of `xorCompress`.
+pub fn xorDecompress(
+    bit_reader: *shared_structs.BulkBitReader,
+    state: *shared_structs.XorState,
+) Error!?u64 {
+    const flag = bit_reader.readBitsNoEof(u2, 2) catch return Error.CorruptedCompressedData;
+
+    switch (flag) {
+        // Case 01: repeated value. value_prime = stored_value_prime, no state change.
+        0b01 => return state.stored_value_prime,
+
+        // Case 00: bucket reuse. Read center_bits of XOR using the stored window.
+        0b00 => {
+            const bucket_leading_zeros =
+                state.stored_leading_zeros orelse return Error.CorruptedCompressedData;
+            const bucket_trailing_zeros =
+                state.stored_trailing_zeros orelse return Error.CorruptedCompressedData;
+            const center_bits: u16 =
+                shared_structs.bits_per_value - @as(u16, bucket_leading_zeros) - @as(
+                    u16,
+                    bucket_trailing_zeros,
+                );
+            const meaningful =
+                bit_reader.readBitsNoEof(u64, center_bits) catch
+                    return Error.CorruptedCompressedData;
+            // The encoder routes xor == 0 through case 01, never case 00, so meaningful is
+            // always non-zero here. Reject a corrupted stream that encodes a zero-XOR reuse
+            // instead of silently repeating the previous value.
+            if (meaningful == 0) return Error.CorruptedCompressedData;
+            const xor_value = meaningful << bucket_trailing_zeros;
+            const value_prime_bits = state.stored_value_prime ^ xor_value;
+            state.stored_value_prime = value_prime_bits;
+            return value_prime_bits;
+        },
+
+        // Case 10: new bucket, center_bits <= 16.
+        0b10 => {
+            const leading_bucket_index =
+                bit_reader.readBitsNoEof(u3, shared_structs.leading_zero_bucket_bits) catch
+                    return Error.CorruptedCompressedData;
+            const center_raw =
+                bit_reader.readBitsNoEof(u4, 4) catch return Error.CorruptedCompressedData;
+            const new_leading_zeros = shared_structs.leading_zero_buckets[leading_bucket_index];
+            // Encoder wrote `center_bits & 0xf`; the 0 sentinel decodes back to 16.
+            const center_bits: u16 = if (center_raw == 0) 16 else @as(u16, center_raw);
+            // No geometry check is needed, unlike case 11: any bucket is at most 24 and
+            // `center_bits` at most 16 here, so the subtraction below cannot underflow.
+            const new_trailing_zeros: u6 =
+                @intCast(shared_structs.bits_per_value - @as(u16, new_leading_zeros) - center_bits);
+            // Read center-1 meaningful bits; prepend the implicit top 1 and shift into place.
+            const meaningful =
+                bit_reader.readBitsNoEof(u64, center_bits - 1) catch
+                    return Error.CorruptedCompressedData;
+            const xor_value = ((meaningful << 1) | 1) << new_trailing_zeros;
+            const value_prime_bits = state.stored_value_prime ^ xor_value;
+            state.stored_value_prime = value_prime_bits;
+            state.stored_leading_zeros = new_leading_zeros;
+            state.stored_trailing_zeros = new_trailing_zeros;
+            return value_prime_bits;
+        },
+
+        // Case 11: new bucket, center_bits > 16.
+        0b11 => {
+            const leading_bucket_index = bit_reader.readBitsNoEof(
+                u3,
+                shared_structs.leading_zero_bucket_bits,
+            ) catch return Error.CorruptedCompressedData;
+            const center_raw = bit_reader.readBitsNoEof(u6, 6) catch
+                return Error.CorruptedCompressedData;
+            // The end-of-stream marker; see `shared_structs.elf_end_marker_lead_index`.
+            if (leading_bucket_index == shared_structs.elf_end_marker_lead_index and
+                center_raw == shared_structs.elf_end_marker_center_raw) return null;
+            const new_leading_zeros = shared_structs.leading_zero_buckets[leading_bucket_index];
+            // Encoder wrote `center_bits & 0x3f`; the 0 sentinel decodes back to 64.
+            const center_bits: u16 = if (center_raw == 0) 64 else @as(u16, center_raw);
+            // Reject a bucket and center that do not fit in 64 bits before the cast below.
+            if (@as(u16, new_leading_zeros) + center_bits > shared_structs.bits_per_value)
+                return Error.CorruptedCompressedData;
+            const new_trailing_zeros: u6 = @intCast(
+                shared_structs.bits_per_value - @as(u16, new_leading_zeros) - center_bits,
+            );
+            const meaningful = bit_reader.readBitsNoEof(u64, center_bits - 1) catch
+                return Error.CorruptedCompressedData;
+            const xor_value = ((meaningful << 1) | 1) << new_trailing_zeros;
+            const value_prime_bits = state.stored_value_prime ^ xor_value;
+            state.stored_value_prime = value_prime_bits;
+            state.stored_leading_zeros = new_leading_zeros;
+            state.stored_trailing_zeros = new_trailing_zeros;
+            return value_prime_bits;
+        },
+    }
 }
 
 test "zigzag can encode and decode small signed integers correctly" {
