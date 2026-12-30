@@ -28,13 +28,11 @@ pub fn build(b: *Build) void {
         "linking",
         "Build a static or dynamic (default) library",
     ) orelse LinkMode.dynamic;
-
     const pic = b.option(
         bool,
         "pic",
         "Use Position Independent Code (PIC)",
     ) orelse null;
-
     const optimize = b.standardOptimizeOption(.{});
 
     // Create root module.
@@ -53,7 +51,6 @@ pub fn build(b: *Build) void {
         .target = target,
         .optimize = optimize,
     });
-
     const translate_pocketfft_step = b.addUpdateSourceFiles();
     translate_pocketfft_step.addCopyFileToSource(translate_pocketfft.getOutput(), "src/pocketfft.zig");
 
@@ -65,11 +62,9 @@ pub fn build(b: *Build) void {
         .version = .{ .major = 0, .minor = 0, .patch = 1 },
     });
     library.step.dependOn(&translate_pocketfft_step.step);
-
     if (linking == LinkMode.static) {
         library.bundle_compiler_rt = true;
     }
-
     b.installArtifact(library);
 
     // Task for building and running tests.
@@ -85,6 +80,8 @@ pub fn build(b: *Build) void {
         }),
     });
     const build_integration_tests = b.addRunArtifact(integration_test_builder);
+    build_integration_tests.has_side_effects = true;
+
     const integration_test_paths_path = "src/integration_tests.zig";
     const format_integration_tests = b.addFmt(.{
         .paths = &.{b.path(integration_test_paths_path)},
@@ -99,11 +96,11 @@ pub fn build(b: *Build) void {
         null,
     );
     const integration_tests = b.addTest(.{ .root_module = integration_test_module });
+    integration_tests.step.dependOn(&format_integration_tests.step);
     const run_integration_tests = b.addRunArtifact(integration_tests);
 
     const test_step = b.step("test", "Run unit and integration tests");
     test_step.dependOn(&run_unit_tests.step);
-    test_step.dependOn(&format_integration_tests.step);
     test_step.dependOn(&run_integration_tests.step);
 }
 
@@ -121,7 +118,6 @@ fn create_module_using_tersets(
         .optimize = optimize,
         .pic = pic,
     });
-
     // Add PocketFFT directly to root_module, as it's a single C file with no dependencies.
     module.addIncludePath(b.path("lib/pocketfft"));
     module.addCSourceFile(.{ .file = b.path("lib/pocketfft/pocketfft.c") });
