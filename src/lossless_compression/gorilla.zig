@@ -87,6 +87,7 @@ pub fn compress(
             // Marker `0`: repeated value.
             try bit_writer.writeBits(@as(u1, 0), 1);
         } else {
+            // Marker `1`: value changed; XOR bits follow.
             try bit_writer.writeBits(@as(u1, 1), 1);
 
             const value_leading_zeros: u5 = @min(@clz(xor_value), maximum_stored_leading_zeros);
@@ -276,8 +277,9 @@ test "gorilla roundtrips special floating-point values" {
 
 test "gorilla roundtrips edge floats" {
     // +0.0 and -0.0 compare numerically equal but differ in the sign bit, so only a bitwise
-    // codec preserves them. `nextAfter` pairs produce the smallest possible XOR, exercising the
-    // maximum leading-zeros path where the count is clamped to `maximum_stored_leading_zeros`.
+    // compression method preserves them. `nextAfter` pairs produce the smallest possible XOR,
+    // exercising the maximum leading-zeros path where the count is clamped to
+    // `maximum_stored_leading_zeros`.
     const uncompressed_values = &[_]f64{
         0.0,
         -0.0,
@@ -291,9 +293,8 @@ test "gorilla roundtrips edge floats" {
     try tester.expectLosslessRoundTrip(testing.allocator, compress, decompress, uncompressed_values);
 }
 
-test "gorilla compresses repeated values below raw size" {
-    // A constant signal collapses to a single marker bit per repeat after the first raw value,
-    // so the byte stream must be far smaller than the raw f64 array.
+test "gorilla compresses repeated values to the expected size" {
+    // Test that Gorilla compresses a constant signal of 10 values to the expected size.
     const allocator = testing.allocator;
 
     var uncompressed_values: [10]f64 = undefined;
@@ -303,15 +304,16 @@ test "gorilla compresses repeated values below raw size" {
     defer compressed_values.deinit(allocator);
 
     try compress(allocator, &uncompressed_values, &compressed_values, "{}");
-
-    try testing.expect(compressed_values.items.len < uncompressed_values.len * @sizeOf(f64));
+    // A constant signal of 10 values is: 64-bit first value + 9 repeat markers (1 bit each) +
+    // the 13-bit end-of-stream marker (1 + 1 + 5 + 6), flushed to ceil(86 / 8) = 11 bytes.
+    try testing.expectEqual(@as(usize, 11), compressed_values.items.len);
 }
 
 test "gorilla correctly errors for malformed headers" {
     const allocator = testing.allocator;
 
     // After the raw first value, the bits `1 1 11111 111110` declare a window of 31 leading zeros
-    // and 63 meaningful bits. Those sum past the 64-bit value width, and the pair is not the
+    // and 63 meaningful bits. Those run past the 64-bit value width, and the pair is not the
     // end-of-stream marker, so the header must be rejected.
     const corrupt_compressed = &[_]u8{
         0xDE, 0xAD, 0xFA, 0xDE, 0x00, 0x00, 0x00, 0x00, // First value, stored raw.
