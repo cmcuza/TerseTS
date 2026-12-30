@@ -50,6 +50,7 @@ Mirror TerseTS Method Enum.
     Camel = 27
     ElfPlus = 28
     Shrink = 29
+    Gorilla = 30
 end
 
 """

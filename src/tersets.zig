@@ -58,6 +58,7 @@ const delta_encoding = @import("lossless_compression/bitpacked_delta_encoding.zi
 const chimp64 = @import("lossless_compression/chimp64.zig");
 const chimp128 = @import("lossless_compression/chimp128.zig");
 const elf = @import("lossless_compression/elf.zig");
+const gorilla = @import("lossless_compression/gorilla.zig");
 const lttb = @import("lossy_compression/line_simplification/largest_triangle_three_buckets.zig");
 const elf_plus = @import("lossless_compression/elf_plus.zig");
 
@@ -116,6 +117,7 @@ pub const Method = enum {
     Camel,
     ElfPlus,
     Shrink,
+    Gorilla,
 };
 
 /// Compress `uncompressed_values` using `method` and its `configuration` and returns the results
@@ -379,6 +381,14 @@ pub fn compress(
                 configuration,
             );
         },
+        .Gorilla => {
+            try gorilla.compress(
+                allocator,
+                uncompressed_values,
+                &compressed_values,
+                configuration,
+            );
+        },
     }
     try compressed_values.append(allocator, @backingInt(method));
     return compressed_values;
@@ -494,6 +504,9 @@ pub fn decompress(
         },
         .ElfPlus => {
             try elf_plus.decompress(allocator, compressed_values_slice, &decompressed_values);
+        },
+        .Gorilla => {
+            try gorilla.decompress(allocator, compressed_values_slice, &decompressed_values);
         },
     }
 
@@ -668,6 +681,7 @@ pub fn extract(
         .MacaqueV,
         .Camel,
         .ElfPlus,
+        .Gorilla,
         => {
             return Error.UnsupportedMethod;
         },
@@ -839,6 +853,7 @@ pub fn rebuild(
         .MacaqueV,
         .Camel,
         .ElfPlus,
+        .Gorilla,
         => {
             return Error.UnsupportedMethod;
         },
@@ -886,7 +901,8 @@ test "extract and rebuild works for any compression method supported" {
             method == Method.MacaqueV or
             method == Method.Elf or
             method == Method.Camel or
-            method == Method.ElfPlus)
+            method == Method.ElfPlus or
+            method == Method.Gorilla)
         {
             // These compression methods are not supported for extraction
             // of the coefficients and indices. This is because even small
