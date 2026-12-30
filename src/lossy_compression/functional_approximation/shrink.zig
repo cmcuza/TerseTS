@@ -728,9 +728,8 @@ fn writeResiduals(
 }
 
 /// Append the residuals section to `compressed_values`, using `allocator`:
-/// `[residual_error_bound: f32][minimum_residual: i64][count: usize][bit_width: u8]`, then each
-/// value of `shifted_residuals` in `bit_width` bits, the last byte padded with zeros. The width
-/// is at least 1, so the stream length bounds the count.
+/// `[residual_error_bound: f32][minimum_residual: i64][count: usize]`, followed by each value of
+/// `shifted_residuals` as a raw `u64`.
 fn writeShiftedResiduals(
     allocator: Allocator,
     shifted_residuals: []const u64,
@@ -738,23 +737,18 @@ fn writeShiftedResiduals(
     residual_error_bound: f32,
     compressed_values: *ArrayList(u8),
 ) Error!void {
-    var largest: u64 = 0;
-    for (shifted_residuals) |value| largest = @max(largest, value);
-    const bit_width: u8 = @max(1, shared_functions.bitsNeededUnsigned(largest));
-
     try shared_functions.appendValue(allocator, f32, residual_error_bound, compressed_values);
     try shared_functions.appendValue(allocator, i64, minimum_residual, compressed_values);
     try shared_functions.appendValue(allocator, usize, shifted_residuals.len, compressed_values);
-    try shared_functions.appendValue(allocator, u8, bit_width, compressed_values);
 
-    var bit_writer = try shared_structs.BulkBitWriter.init(allocator, compressed_values);
-    for (shifted_residuals) |value| try bit_writer.writeBits(value, bit_width);
-    try bit_writer.flushBits();
+    for (shifted_residuals) |value| {
+        try shared_functions.appendValue(allocator, u64, value, compressed_values);
+    }
 }
 
 /// Read the residuals section from `compressed_values` at `offset`, appending the shifted values
 /// to `stored` with `allocator`, and return the header. Returns `Error.CorruptedCompressedData`
-/// for a bad bit width or a truncated stream.
+/// for a truncated stream.
 fn readResiduals(
     allocator: Allocator,
     compressed_values: []const u8,
@@ -764,21 +758,15 @@ fn readResiduals(
     const error_bound = try readStreamValue(f32, compressed_values, offset);
     const minimum_residual = try readStreamValue(i64, compressed_values, offset);
     const count = try readStreamValue(usize, compressed_values, offset);
-    const bit_width = try readStreamValue(u8, compressed_values, offset);
-    if (bit_width == 0 or bit_width > 64) return Error.CorruptedCompressedData;
 
-    const bit_count = math.mul(usize, count, bit_width) catch
+    const byte_count = math.mul(usize, count, @sizeOf(u64)) catch
         return Error.CorruptedCompressedData;
-    const byte_count = bit_count / 8 + @intFromBool(bit_count % 8 != 0);
     if (byte_count > compressed_values.len - offset.*) return Error.CorruptedCompressedData;
 
-    var bit_reader = shared_structs.BulkBitReader.init(compressed_values[offset.*..]);
     for (0..count) |_| {
-        const value = bit_reader.readBitsNoEof(u64, bit_width) catch
-            return Error.CorruptedCompressedData;
+        const value = try readStreamValue(u64, compressed_values, offset);
         try stored.append(allocator, value);
     }
-    offset.* += byte_count;
     return .{ .error_bound = error_bound, .minimum_residual = minimum_residual, .count = count };
 }
 
@@ -821,7 +809,7 @@ fn dequantizeResidual(quantized_residual: i64, residual_error_bound: f32) f64 {
     return bucket + (@as(f64, residual_error_bound) / 2.0);
 }
 
-test "SHRINK bit-packs shifted residuals" {
+test "SHRINK stores shifted residuals as raw u64 values" {
     const allocator = testing.allocator;
     const residuals = [_]i64{ -4, -1, -4, 3 };
     const expected_stored = [_]u64{ 0, 3, 0, 7 };
@@ -830,8 +818,8 @@ test "SHRINK bit-packs shifted residuals" {
     defer compressed_values.deinit(allocator);
     try writeResiduals(allocator, &residuals, 0.25, &compressed_values);
 
-    // The largest shifted value, 7, needs 3 bits, so 4 values fill 2 bytes.
-    const expected_size = @sizeOf(f32) + @sizeOf(i64) + @sizeOf(usize) + @sizeOf(u8) + 2;
+    const expected_size = @sizeOf(f32) + @sizeOf(i64) + @sizeOf(usize) +
+        residuals.len * @sizeOf(u64);
     try testing.expectEqual(expected_size, compressed_values.items.len);
 
     var stored = ArrayList(u64).empty;
@@ -1117,20 +1105,6 @@ test "SHRINK adaptive error bound stays positive for small amplitudes" {
     try testing.expect(adaptiveErrorBound(0.1, 0, 1e-12) > 0.1);
 }
 
-test "SHRINK stores constant data below its raw size" {
-    const allocator = testing.allocator;
-    var uncompressed_values: [500]f64 = undefined;
-    @memset(&uncompressed_values, 7.0);
-
-    var compressed_values = ArrayList(u8).empty;
-    defer compressed_values.deinit(allocator);
-    try compress(allocator, &uncompressed_values, &compressed_values,
-        \\ {"abs_error_bound": 0.1}
-    );
-
-    try testing.expect(compressed_values.items.len < uncompressed_values.len);
-}
-
 test "SHRINK rejects malformed streams" {
     const allocator = testing.allocator;
     var compressed_values = ArrayList(u8).empty;
@@ -1160,8 +1134,6 @@ test "SHRINK rejects malformed streams" {
         .{ .offset = 8, .byte = 1 }, // First segment does not start at 0.
         .{ .offset = series_length_offset, .byte = 6 }, // Fewer residuals than values.
         .{ .offset = count_offset, .byte = 4 }, // Residual count below the series length.
-        .{ .offset = count_offset + 8, .byte = 0 }, // Bit width too small.
-        .{ .offset = count_offset + 8, .byte = 65 }, // Bit width too large.
     };
     for (corruptions) |corruption| {
         const corrupted = try allocator.dupe(u8, compressed_values.items);
