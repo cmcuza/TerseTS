@@ -312,12 +312,12 @@ test "gorilla compresses repeated values to the expected size" {
 test "gorilla correctly errors for malformed headers" {
     const allocator = testing.allocator;
 
-    // After the raw first value, the bits `1 1 11111 111110` declare a window of 31 leading zeros
-    // and 63 meaningful bits. Those run past the 64-bit value width, and the pair is not the
-    // end-of-stream marker, so the header must be rejected.
+    // A valid window must fit in 64 bits: leading zeros + meaningful bits <= 64. This stream's
+    // first XOR header has 31 leading zeros and 63 meaningful bits (31 + 63 > 64), so decode
+    // must fail. The same pair is also not the end-of-stream marker.
     const corrupt_compressed = &[_]u8{
         0xDE, 0xAD, 0xFA, 0xDE, 0x00, 0x00, 0x00, 0x00, // First value, stored raw.
-        0xFF, 0xF0, // Window header that runs past the end of the value.
+        0xFF, 0xF0, // Invalid window: 31 leading zeros + 63 meaningful bits.
     };
     var uncompressed_values = ArrayList(f64).empty;
     defer uncompressed_values.deinit(allocator);
