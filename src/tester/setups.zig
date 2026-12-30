@@ -61,7 +61,11 @@ pub fn assertEqual(
     decompressed_values: []const f64,
     _: []const u8,
 ) !void {
-    try testing.expectEqualSlices(f64, uncompressed_values, decompressed_values);
+    try testing.expectEqualSlices(
+        u64,
+        std.mem.bytesAsSlice(u64, std.mem.sliceAsBytes(uncompressed_values)),
+        std.mem.bytesAsSlice(u64, std.mem.sliceAsBytes(decompressed_values)),
+    );
 }
 
 /// Assert that `uncompressed_values` and `decompressed_values` are within an absolute error bound.

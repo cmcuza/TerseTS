@@ -47,7 +47,7 @@ pub fn generateRandomValuesInt(allocator: Allocator, uncompressed_values: *Array
 /// The value is sampled logarithmically to ensure better coverage across orders of magnitude.
 pub fn generateRandomValuesLog(allocator: Allocator, uncompressed_values: *ArrayList(f64), random: Random) !void {
     // Set the range to the min and max of f64 to ensure that we include all possible f64 values.
-    const at_least = std.math.floatMin(f64);
+    const at_least = -std.math.floatMax(f64);
     const at_most = std.math.floatMax(f64);
     const at_least_log = toLog(f64, at_least);
     const at_most_log = toLog(f64, at_most);
@@ -59,6 +59,15 @@ pub fn generateRandomValuesLog(allocator: Allocator, uncompressed_values: *Array
         const log_sample = at_least_log + (at_most_log - at_least_log) * rand_value;
         const random_value = fromLog(f64, log_sample);
         try uncompressed_values.append(allocator, random_value);
+    }
+}
+
+/// Generate a sequence of `f64` values from a random walk using `random` and add them to `uncompressed_values`.
+pub fn generateRandomValuesWalk(allocator: Allocator, uncompressed_values: *ArrayList(f64), random: Random) !void {
+    var value = (random.float(f64) - 0.5) * 2e6;
+    for (0..numberOfValuesToGenerate(random)) |_| {
+        value += random.float(f64) - 0.5;
+        try uncompressed_values.append(allocator, value);
     }
 }
 
@@ -76,7 +85,7 @@ pub fn generateLinearValues(allocator: Allocator, uncompressed_values: *ArrayLis
     const intercept = @as(f64, @bitCast(random.int(u64)));
 
     for (0..numberOfValuesToGenerate(random)) |index| {
-        const linear_value = slope * @as(f64, @bitCast(index + 1)) + intercept;
+        const linear_value = slope * @as(f64, @floatFromInt(index + 1)) + intercept;
         try uncompressed_values.append(allocator, linear_value);
     }
 }
