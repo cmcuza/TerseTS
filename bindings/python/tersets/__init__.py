@@ -165,6 +165,7 @@ class Method(Enum):
     ElfPlus = 28
     Shrink = 29
     Gorilla = 30
+    SerfXOR = 31
 
 
 # Public API.

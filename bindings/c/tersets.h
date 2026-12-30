@@ -40,6 +40,7 @@ enum Method {
   ElfPlus                        = 28,
   Shrink                        = 29,
   Gorilla                       = 30,
+  SerfXOR                       = 31,
 };
 
 // A pointer to uncompressed values and the number of values.

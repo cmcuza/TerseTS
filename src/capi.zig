@@ -319,6 +319,7 @@ test "method enum must match method constants" {
     try testing.expectEqual(@backingInt(tersets.Method.ElfPlus), 28);
     try testing.expectEqual(@backingInt(tersets.Method.Shrink), 29);
     try testing.expectEqual(@backingInt(tersets.Method.Gorilla), 30);
+    try testing.expectEqual(@backingInt(tersets.Method.SerfXOR), 31);
 }
 
 test "error for unknown compression method" {
