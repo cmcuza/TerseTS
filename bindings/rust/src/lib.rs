@@ -57,6 +57,7 @@ pub enum Method {
     Camel,
     ElfPlus,
     Shrink,
+    Gorilla,
     SerfXOR,
 }
 

@@ -291,6 +291,7 @@ pub fn defaultConfigurationBuilder(
         .RunLengthEncoding,
         .Chimp64,
         .Chimp128,
+        .Gorilla,
         .BitPackedDeltaEncoding,
         .Elf,
         .ElfPlus,
