@@ -567,14 +567,11 @@ const Histogram = struct {
 
             try self.merge_queue.add(MergeError{ .index = index, .merge_error = new_merge_error });
 
-            if (index > 0) {
-                // Update error for the previous bucket. Since the function is called at `index-1`,
-                // the function will not return `Error.ItemNotFound` when accessing `index+1`.
-                try self.merge(index - 1);
-            }
-
             try self.updateAllIndex(index + 1);
         }
+
+        // The merged bucket also changes the error of the pair before it, even when it is last.
+        if (index > 0) try self.merge(index - 1);
     }
 
     /// Update the merge error for the bucket at 'index'.
@@ -810,8 +807,9 @@ test "Random clusters, elements per cluster and values for PWCH" {
 
     const min_value: f64 = -1e6;
     const cluster_width: f64 = tester.generateBoundedRandomValue(f64, 100, 1000, random);
-    // Generate min gap.
-    const gap: f64 = cluster_width + tester.generateBoundedRandomValue(
+    // Clusters are further apart than they are wide, so that merging inside a cluster is always
+    // cheaper than merging across two, and Min-Merge recovers the clusters exactly.
+    const gap: f64 = 2.0 * cluster_width + tester.generateBoundedRandomValue(
         f64,
         500,
         1000,
@@ -1048,4 +1046,29 @@ test "check PWLH configuration parsing" {
         &compressed_values,
         method_configuration,
     );
+}
+
+test "Histogram keeps every queued merge error up to date" {
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(5);
+    const random = prng.random();
+
+    for ([_]u32{ 2, 3, 8 }) |maximum_buckets| {
+        var histogram = try Histogram.init(allocator, maximum_buckets, .constant);
+        defer histogram.deinit();
+
+        for (0..500) |index| {
+            try histogram.insert(index, random.float(f64) * 1000);
+            for (0..histogram.len() - 1) |i| {
+                const position = try histogram.merge_queue.getIndex(
+                    .{ .index = i, .merge_error = 0 },
+                );
+                const queued = try histogram.merge_queue.get(position);
+                try testing.expectEqual(
+                    try histogram.calculateConstantApproximationMergeError(i),
+                    queued.merge_error,
+                );
+            }
+        }
+    }
 }
